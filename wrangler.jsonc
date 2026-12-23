@@ -1,0 +1,17 @@
+{
+  // forge-mirror: content-addressed source cache (see src/index.ts)
+  "name": "forge-mirror",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // Serve at https://forge-mirror.<subdomain>.workers.dev; no per-version preview URLs.
+  "workers_dev": true,
+  "preview_urls": false,
+  "r2_buckets": [
+    { "binding": "CACHE", "bucket_name": "forge-mirror" }
+  ],
+  "vars": {
+    // Comma-separated upstream hosts allowed for fills; empty allows any.
+    "ALLOWED_HOSTS": ""
+  }
+  // FILL_TOKEN_SHA256 (sha256 of the fill token) is a secret: run ./new-token
+}
