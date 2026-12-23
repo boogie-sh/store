@@ -1,76 +1,101 @@
 #!/bin/bash
-# End-to-end test: wrangler dev (local workerd + simulated R2) against a local upstream.
+# End-to-end test: wrangler dev (local workerd + simulated R2) serving a small store made
+# here the way forge lays one out: two indexes, a tag chain with a deleted tag, build
+# records and a log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-up_port=18871 port=18872
+port=18872
 work=$(mktemp -d)
 trap 'pkill -P $$ 2>/dev/null; pkill -f -- "--port $port" 2>/dev/null; pkill -f "entry=localhost:$port" 2>/dev/null; rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
-
-# Upstream: a static file server with one known file.
-mkdir -p "$work/up"
-head -c 3000000 /dev/urandom > "$work/up/pkg-1.0.tar.xz"
-sum=$(sha256sum "$work/up/pkg-1.0.tar.xz" | cut -d' ' -f1)
 if curl -s -o /dev/null "http://127.0.0.1:$port/"; then fail "port $port is in use (a stale wrangler dev?)"; fi
-python3 -m http.server --bind 127.0.0.1 $up_port --directory "$work/up" >/dev/null 2>&1 &
-# An object stored the old way, under sha256/<hash> (before keys were sharded).
-legacy="$work/legacy.bin"; head -c 20000 /dev/urandom > "$legacy"; legsum=$(sha256sum "$legacy" | cut -d' ' -f1)
-npx wrangler r2 object put "forge-mirror/sha256/$legsum" --file "$legacy" --local --persist-to "$work/state" >"$work/seed.log" 2>&1 ||
-    { cat "$work/seed.log"; fail "could not seed a legacy object"; }
-tokhash=$(printf testtoken | sha256sum | cut -d" " -f1)
-npx wrangler dev --port $port --var "FILL_TOKEN_SHA256:$tokhash" --persist-to "$work/state" >"$work/wrangler.log" 2>&1 &
+
+store=$work/store
+# put FILE: store it as a data object; prints its hash.
+put() {
+    local h; h=$(sha256sum "$1" | cut -d' ' -f1)
+    mkdir -p "$store/obj/${h:0:2}"
+    cp "$1" "$store/obj/${h:0:2}/$h-0644"
+    echo "$h"
+}
+# json TEXT: store TEXT as a data object; prints its hash.
+json() { printf '%s' "$1" > "$work/j"; put "$work/j"; }
+setref() { mkdir -p "$(dirname "$store/ref/$1")"; echo "$2" > "$store/ref/$1"; }
+
+head -c 300000 /dev/urandom > "$work/foo1"; pkg1=$(put "$work/foo1")
+head -c 1000 /dev/urandom > "$work/foo2"; pkg2=$(put "$work/foo2")
+echo "build log of foo 1.0" > "$work/log1"; log1=$(put "$work/log1")
+key1=$(printf key1 | sha256sum | cut -d' ' -f1) key2=$(printf key2 | sha256sum | cut -d' ' -f1)
+setref "key/${key1:0:2}/$key1" "$(json "{\"outputs\":{\"foo\":\"$pkg1\"},\"log\":\"$log1\"}")"
+setref "key/${key2:0:2}/$key2" "$(json "{\"outputs\":{\"foo\":\"$pkg2\"}}")"
+idx1=$(json "{\"arch\":\"x86_64\",\"packages\":{\"foo\":{\"version\":\"1.0-1\",\"key\":\"$key1\",\"sha256\":\"$pkg1\"}}}")
+idx2=$(json "{\"arch\":\"x86_64\",\"packages\":{\"foo\":{\"version\":\"2.0-1\",\"key\":\"$key2\",\"sha256\":\"$pkg2\"}}}")
+ts1=$(json "{\"tags\":{\"2026-12-01.1796083200\":\"$idx1\",\"old\":\"$idx1\"}}")
+ts2=$(json "{\"previous\":\"$ts1\",\"tags\":{\"2026-12-02.1796169600\":\"$idx2\",\"old\":\"\"}}")
+setref x86_64/index "$idx2"
+setref x86_64/tags "$ts2"
+
+(cd "$store" && find obj ref -type f) | while read -r k; do
+    npx wrangler r2 object put "darnix-store/$k" --file "$store/$k" --local --persist-to "$work/state" >>"$work/seed.log" 2>&1 ||
+        { cat "$work/seed.log"; fail "could not seed $k"; }
+done
+npx wrangler dev --port $port --persist-to "$work/state" >"$work/wrangler.log" 2>&1 &
 for _ in $(seq 60); do curl -sf "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.5; done
 curl -sf "http://127.0.0.1:$port/" >/dev/null || { cat "$work/wrangler.log"; fail "worker did not start"; }
 
-base="http://127.0.0.1:$port/sha256"
-src="http://127.0.0.1:$up_port/pkg-1.0.tar.xz"
-auth=(-H "authorization: Bearer testtoken")
-code() { curl -s -o "$work/out" -w '%{http_code}' "$@"; }
+base="http://127.0.0.1:$port"
+code() { curl -s -o "$work/out" -D "$work/hdr" -w '%{http_code}' "$@"; }
+hdr() { grep -i "^$1:" "$work/hdr" | cut -d' ' -f2- | tr -d '\r'; }
+obj() { echo "$base/obj/${1:0:2}/$1-0644"; }
 
-[ "$(code -I "$base/$sum")" = 404 ] || fail "HEAD of uncached object should be 404"
-[ "$(code "$base/$sum?url=$src")" = 401 ] || fail "fill without token should be 401"
-curl -s -D - -o /dev/null "$base/$sum?url=$src" | grep -qi '^www-authenticate: Bearer' || fail "401 should carry WWW-Authenticate"
-[ "$(code -I "$base/$sum")" = 404 ] || fail "a refused fill must not store anything"
-[ "$(code "${auth[@]}" "$base/$sum?url=$src" -H 'authorization: Bearer wrong')" = 401 ] || fail "wrong token should be 401"
+# The store's own files.
+[ "$(code "$(obj "$pkg1")")" = 200 ] || fail "object should be 200"
+cmp -s "$work/out" "$work/foo1" || fail "object content differs"
+[ "$(hdr cache-control)" = "public, max-age=31536000, immutable" ] || fail "object cache-control: $(hdr cache-control)"
+[ "$(hdr content-type)" = "application/octet-stream" ] || fail "object content-type: $(hdr content-type)"
+[ "$(code -I "$(obj "$pkg1")")" = 200 ] || fail "HEAD of object should be 200"
+[ "$(hdr content-length)" = 300000 ] || fail "HEAD content-length: $(hdr content-length)"
+[ "$(code -H 'range: bytes=100-199' "$(obj "$pkg1")")" = 206 ] || fail "range should be 206"
+cmp -s "$work/out" <(tail -c +101 "$work/foo1" | head -c 100) || fail "range content"
+[ "$(hdr content-range)" = "bytes 100-199/300000" ] || fail "content-range: $(hdr content-range)"
+[ "$(code "$base/obj/zz/$pkg1-0644")" = 404 ] || fail "wrong shard should be 404"
+[ "$(code "$base/obj/${pkg1:0:2}/$pkg1")" = 404 ] || fail "object without mode should be 404"
+[ "$(code "$base/ref/x86_64/index")" = 200 ] || fail "ref should be 200"
+[ "$(cat "$work/out")" = "$idx2" ] || fail "ref content"
+[ "$(hdr cache-control)" = "public, max-age=60" ] || fail "ref cache-control: $(hdr cache-control)"
+[ "$(code "$base/ref/../obj")" = 404 ] || fail "ref with .. should be 404"
+[ "$(code -X PUT --data-binary x "$(obj "$pkg1")")" = 405 ] || fail "PUT should be 405"
 
-bad=$(printf '%064d' 0)
-[ "$(code "${auth[@]}" "$base/$bad?url=$src")" = 502 ] || fail "hash mismatch should be 502: $(cat "$work/out")"
-grep -q "does not match" "$work/out" || fail "mismatch message: $(cat "$work/out")"
-[ "$(code -I "$base/$bad")" = 404 ] || fail "mismatched content must not be cached"
+# Routed names: tags for good, current for a minute.
+[ "$(code "$base/x86_64/current/index.json")" = 302 ] || fail "current index should redirect"
+[ "$(hdr location)" = "$(obj "$idx2")" ] || fail "current index location: $(hdr location)"
+[ "$(hdr cache-control)" = "public, max-age=60" ] || fail "current cache-control: $(hdr cache-control)"
+[ "$(code "$base/x86_64/2026-12-01.1796083200/packages/foo-1.0-1.pkg.tar.zst")" = 302 ] || fail "tagged package should redirect"
+[ "$(hdr location)" = "$(obj "$pkg1")" ] || fail "tagged package location: $(hdr location)"
+[ "$(hdr cache-control)" = "public, max-age=31536000, immutable" ] || fail "tag cache-control: $(hdr cache-control)"
+curl -sfL -o "$work/got" "$base/x86_64/current/packages/foo-2.0-1.pkg.tar.zst" || fail "following the redirect"
+cmp -s "$work/got" "$work/foo2" || fail "followed package differs"
+[ "$(code "$base/x86_64/2026-12-01.1796083200/logs/foo-1.0-1.log")" = 302 ] || fail "log should redirect"
+[ "$(hdr location)" = "$(obj "$log1")" ] || fail "log location: $(hdr location)"
+[ "$(code "$base/x86_64/current/logs/foo-2.0-1.log")" = 404 ] || fail "a build without a log: 404"
+[ "$(code "$base/x86_64/current/packages/foo-1.0-1.pkg.tar.zst")" = 404 ] || fail "another index's package: 404"
+[ "$(code "$base/x86_64/old/index.json")" = 404 ] || fail "a deleted tag should be 404"
+[ "$(code "$base/x86_64/nope/index.json")" = 404 ] || fail "an unknown tag should be 404"
+[ "$(hdr cache-control)" = "no-store" ] || fail "404 cache-control: $(hdr cache-control)"
+[ "$(code "$base/aarch64/current/index.json")" = 404 ] || fail "no aarch64 index: 404"
+[ "$(code "$base/x86_64/user/current/index.json")" = 404 ] || fail "no user layer index: 404"
+[ "$(code "$base/riscv64/current/index.json")" = 404 ] || fail "unknown arch: 404"
 
-[ "$(code "${auth[@]}" "$base/$sum?url=$src")" = 200 ] || fail "fill should be 200: $(cat "$work/out")"
-[ "$(sha256sum < "$work/out" | cut -d' ' -f1)" = "$sum" ] || fail "filled content differs"
-
-# Uploads: token required, content must match the hash, then it is served like a fill.
-up="$work/upload.bin"; head -c 50000 /dev/urandom > "$up"; upsum=$(sha256sum "$up" | cut -d' ' -f1)
-[ "$(code -X PUT --data-binary @"$up" "$base/$upsum")" = 401 ] || fail "upload without token should be 401"
-[ "$(code "${auth[@]}" -X PUT --data-binary @"$up" "$base/$bad")" = 400 ] || fail "mismatched upload should be 400: $(cat "$work/out")"
-[ "$(code -I "$base/$bad")" = 404 ] || fail "mismatched upload must not be stored"
-[ "$(code "${auth[@]}" -X PUT --data-binary @"$up" "$base/$upsum?name=up.bin")" = 201 ] || fail "upload should be 201: $(cat "$work/out")"
-[ "$(code "${auth[@]}" -X PUT --data-binary @"$up" "$base/$upsum")" = 200 ] || fail "second upload should be 200"
-[ "$(code "$base/$upsum")" = 200 ] || fail "uploaded file should be served"
-cmp -s "$work/out" "$up" || fail "uploaded content differs"
-
-kill %1  # upstream gone: everything below must come from the cache, without a token
-[ "$(code "$base/$sum")" = 200 ] || fail "cached read should be 200"
-[ "$(sha256sum < "$work/out" | cut -d' ' -f1)" = "$sum" ] || fail "cached content differs"
-[ "$(code -I "$base/$sum")" = 200 ] || fail "HEAD of cached object should be 200"
-[ "$(code -H 'range: bytes=100-199' "$base/$sum")" = 206 ] || fail "range should be 206"
-[ "$(wc -c < "$work/out")" = 100 ] || fail "range length"
-cmp -s "$work/out" <(tail -c +101 "$work/up/pkg-1.0.tar.xz" | head -c 100) || fail "range content"
-curl -sI "$base/$sum" | grep -qi "cache-control: public, max-age=31536000, immutable" || fail "immutable cache-control"
-[ "$(code "$base/nothex")" = 404 ] || fail "bad path should be 404"
-# The sharded form of the path is the same object; a shard that isn't the hash's is not.
-[ "$(code "$base/${sum:0:2}/$sum")" = 200 ] || fail "sharded path should be 200"
-[ "$(sha256sum < "$work/out" | cut -d' ' -f1)" = "$sum" ] || fail "sharded path content differs"
-[ "$(code "$base/zz/$sum")" = 404 ] || fail "non-hex shard should be 404"
-wrong=$(printf '%02x' $(( (16#${sum:0:2} + 1) % 256 )))
-[ "$(code "$base/$wrong/$sum")" = 404 ] || fail "wrong shard should be 404"
-# A legacy object is served (and moved to the sharded key), without a token.
-[ "$(code -I "$base/$legsum")" = 200 ] || fail "legacy object HEAD should be 200"
-[ "$(code "$base/${legsum:0:2}/$legsum")" = 200 ] || fail "legacy object should be served"
-cmp -s "$work/out" "$legacy" || fail "legacy content differs"
-r2get() { npx wrangler r2 object get "forge-mirror/$1" --pipe --local --persist-to "$work/state" 2>/dev/null; }
-r2get "sha256/${legsum:0:2}/$legsum" | cmp -s - "$legacy" || fail "legacy object not at its sharded key"
-if r2get "sha256/$legsum" | grep -q .; then fail "legacy key not removed"; fi
+# Listings, for people.
+[ "$(code "$base/x86_64/current")" = 301 ] || fail "a directory without / should redirect"
+[ "$(hdr location)" = "$base/x86_64/current/" ] || fail "slash location: $(hdr location)"
+[ "$(code "$base/x86_64/")" = 200 ] || fail "arch listing should be 200"
+for t in current 2026-12-01.1796083200 2026-12-02.1796169600 user; do
+    grep -q ">$t/<" "$work/out" || fail "arch listing lacks $t: $(cat "$work/out")"
+done
+if grep -q '>old/' "$work/out"; then fail "a deleted tag is listed"; fi
+[ "$(code "$base/x86_64/current/packages/")" = 200 ] || fail "package listing should be 200"
+grep -q 'foo-2.0-1.pkg.tar.zst' "$work/out" || fail "package listing: $(cat "$work/out")"
+[ "$(code "$base/")" = 200 ] || fail "root listing should be 200"
+grep -q '>aarch64/<' "$work/out" || fail "root listing: $(cat "$work/out")"
 echo "PASS"

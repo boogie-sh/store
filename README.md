@@ -1,35 +1,44 @@
-# forge-mirror
+# darnix-store
 
-A content-addressed download cache on Cloudflare Workers + R2. forge fetches sources from
-it by sha256; on a miss the Worker downloads the upstream file once, R2 verifies it
-against the hash while storing it, and every later download comes from Cloudflare.
+The served store: a Cloudflare Worker in front of the R2 bucket that `forge push` fills
+(see the main README, "Repositories"). It only reads.
 
 | Request | Result |
 |---|---|
-| `GET /sha256/<hash>` (cached) | the file. No token needed. Ranges supported. Cached at the edge for good. |
-| `GET /sha256/<hash>?url=<upstream>` (not cached) + `Authorization: Bearer <token>` | downloads, verifies and stores it, then serves it |
-| same without a valid token | `401`: nothing is downloaded or stored |
-| upstream content doesn't match the hash | `502`: nothing is stored |
-| `HEAD /sha256/<hash>` | `200` if cached, `404` if not (never fetches) |
+| `GET /obj/<xx>/<sha256>-<mode>` | the object; Range, ETag and conditional requests; cached for good |
+| `GET /ref/...` | a ref (the current index, the tag chain, build records by key); cached for a minute |
+| `GET /<arch>/<tag>/index.json` | `302` to the index object the tag names; cached for good (tags never move) |
+| `GET /<arch>/<tag>/packages/<name>-<version>.pkg.tar.zst` | `302` to the package object |
+| `GET /<arch>/<tag>/logs/<name>-<version>.log` | `302` to its build log, if the store has it |
+| `GET /<arch>/current/...` | the same for the current index; cached for a minute |
+| `GET /<arch>/<layer>/<tag>/...` | the same for a layer's indexes (`user`) |
+| a directory, ending in `/` (`/`, `/<arch>/`, `/<arch>/<tag>/packages/`) | an HTML listing |
+| anything else, an unknown tag, a deleted one | `404`, never cached (a publish may make it exist) |
+
+Every file is `application/octet-stream`. `forge push` sets each object's
+`Cache-Control` when it uploads; the Worker uses the same values when one is missing.
 
 ## Deploy
 
 ```sh
 npm install
-npx wrangler login
-npx wrangler r2 bucket create forge-mirror
-./new-token                               # prints the token once: save it
-npx wrangler deploy
+npx wrangler login                      # or export CLOUDFLARE_API_TOKEN
+npx wrangler r2 bucket create darnix-store
+npx wrangler deploy                     # task edge:deploy
 ```
 
-Then in `forge.yaml` set `mirror: https://forge-mirror.<subdomain>.workers.dev`, and export
-`FORGE_MIRROR_TOKEN` when building so that forge fills the mirror. Without the token, forge
-only reads from the mirror and falls back to upstream for anything not cached yet.
-The Worker never sees the token at rest: `new-token` generates it, prints it once, and uploads
-only its sha256 as the `FILL_TOKEN_SHA256` secret. The Worker hashes each bearer token it is
-sent and compares hashes. Lost the token, or want to rotate it? Run `./new-token` again.
-Optionally restrict fills to known hosts with the `ALLOWED_HOSTS` var in `wrangler.jsonc`.
+It is then at `https://darnix-store.<subdomain>.workers.dev`. For a domain of your own, add
+a route or custom domain for the Worker in `wrangler.jsonc` (`"routes"`), so Cloudflare's
+cache sits in front. Push the store to the bucket with rclone (an R2 remote with an S3
+API token for it):
+
+```sh
+forge gc && forge push r2:darnix-store
+```
+
+and list the URL in forge.yaml's `stores:`.
 
 ## Test
 
-`npm test` runs `wrangler dev` locally (simulated R2) against a local upstream server.
+`npm test` (`task edge:test`) runs `wrangler dev` (local workerd, simulated R2) on a small
+store laid out as forge lays one out, and checks every route above.

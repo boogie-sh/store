@@ -1,17 +1,14 @@
 {
-  // forge-mirror: content-addressed source cache (see src/index.ts)
-  "name": "forge-mirror",
+  // darnix-store: the served store, read-only from the bucket forge push fills (see
+  // src/index.ts).
+  "name": "darnix-store",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
-  // Serve at https://forge-mirror.<subdomain>.workers.dev; no per-version preview URLs.
+  // Served at https://darnix-store.<subdomain>.workers.dev until a domain is routed to it;
+  // no per-version preview URLs.
   "workers_dev": true,
   "preview_urls": false,
   "r2_buckets": [
-    { "binding": "CACHE", "bucket_name": "forge-mirror" }
-  ],
-  "vars": {
-    // Comma-separated upstream hosts allowed for fills; empty allows any.
-    "ALLOWED_HOSTS": ""
-  }
-  // FILL_TOKEN_SHA256 (sha256 of the fill token) is a secret: run ./new-token
+    { "binding": "STORE", "bucket_name": "darnix-store" }
+  ]
 }

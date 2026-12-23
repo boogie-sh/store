@@ -1,220 +1,270 @@
-// forge-mirror: a content-addressed download cache on Cloudflare Workers + R2.
+// darnix-store: the served store, read-only, from an R2 bucket that `forge push` fills
+// (see README "Repositories" and PLAN "The published store").
 //
-//   GET  /sha256/<hash>?url=<upstream>   the file with that sha256
-//   HEAD /sha256/<hash>                  is it cached? (never fetches)
-//   PUT  /sha256/<hash>                  upload the file yourself (token; for upstreams
-//                                        that refuse the Worker)
+//   /obj/<xx>/<sha256>-<mode>, /ref/...      the store's own files, as they are on disk
+//   /<arch>/[<layer>/]<tag>/index.json       redirect to the tag's index object
+//   /<arch>/[<layer>/]<tag>/packages/<name>-<version>.pkg.tar.zst
+//   /<arch>/[<layer>/]<tag>/logs/<name>-<version>.log
+//   /<arch>/[<layer>/]current/...            the same for the current index
+//   directories (ending in /)                listings, for people
 //
-// Each path also works as /sha256/<ab>/<hash> (ab: the hash's first two characters),
-// which is how objects are stored: in R2 under sha256/<ab>/<hash>, the same layout as a
-// pkg repository, so one bucket can hold both. Objects stored before that, under
-// sha256/<hash>, are moved to the new key the first time they are asked for.
-//
-// On a miss the Worker downloads <upstream> and stores it in R2.
-// R2 checks the sha256 itself while storing (put's `sha256` option), so content that
-// doesn't match the hash is rejected and never cached. Filling the cache needs the bearer
-// token, so nobody else can use the Worker to host arbitrary files. The Worker never holds
-// the token itself, only its sha256 (FILL_TOKEN_SHA256, see new-token). Cached objects are
-// public: they are identified by hash and are immutable.
+// Tags never move, so what a tag resolves to is cached for good; "current" moves, so for
+// a minute. Nothing here writes: forge push uploads with rclone.
 
 export interface Env {
-	CACHE: R2Bucket;
-	// Lowercase hex sha256 of the fill token. Unset: read-only mirror.
-	FILL_TOKEN_SHA256?: string;
-	// Optional comma-separated list of upstream hosts allowed for fills, e.g.
-	// "ftpmirror.gnu.org,github.com". Empty: any host.
-	ALLOWED_HOSTS?: string;
-	// Fills without Content-Length are buffered in memory; refuse above this (bytes).
-	MAX_BUFFERED_BYTES?: string;
+  STORE: R2Bucket;
 }
 
-const PATH = /^\/sha256\/(?:([0-9a-f]{2})\/)?([0-9a-f]{64})$/;
+const ARCHES = ["x86_64", "aarch64"];
+const LAYERS = ["user"];
+const CURRENT = "current";
 const IMMUTABLE = "public, max-age=31536000, immutable";
+const SHORT = "public, max-age=60";
+const HASH = /^[0-9a-f]{64}$/;
+const TAG = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
+const OBJ = /^obj\/([0-9a-f]{2})\/([0-9a-f]{64})-[0-7]{4}$/;
+const REF = /^ref(\/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+$/;
+const MAX_CHAIN = 10000;
+
+interface Entry {
+  version: string;
+  key: string;
+  sha256: string;
+}
+interface Index {
+  packages: Record<string, Entry>;
+}
+interface TagSet {
+  previous?: string;
+  tags: Record<string, string>;
+}
+interface BuildRecord {
+  log?: string;
+}
 
 export default {
-	async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-		const url = new URL(req.url);
-		if (url.pathname === "/") {
-			return text(200, "forge-mirror: GET /sha256/<hash>?url=<upstream>\n");
-		}
-		const m = PATH.exec(url.pathname);
-		if (!m || (m[1] !== undefined && m[1] !== m[2].slice(0, 2))) {
-			return text(404, "not found: use /sha256/<64 lowercase hex chars>\n");
-		}
-		if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "PUT") return text(405, "method not allowed\n");
-		const hash = m[2];
-		const key = objectKey(hash);
-		await migrate(env, hash);
-
-		if (req.method === "PUT") return upload(req, env, key, hash);
-
-		if (req.method === "HEAD") {
-			const head = await env.CACHE.head(key);
-			return head ? new Response(null, { headers: objectHeaders(head, hash) }) : new Response(null, { status: 404 });
-		}
-
-		// Whole-file requests can be answered from the edge cache, which is in front of R2.
-		const ranged = req.headers.has("range");
-		const edgeKey = new Request(`${url.origin}/sha256/${hash}`);
-		if (!ranged) {
-			const hit = await caches.default.match(edgeKey);
-			if (hit) return hit;
-		}
-
-		let obj = await env.CACHE.get(key, { range: req.headers });
-		if (!obj) {
-			const failed = await fill(req, url, env, key, hash);
-			if (failed) return failed;
-			obj = await env.CACHE.get(key, { range: req.headers });
-			if (!obj) return text(500, "stored object vanished\n");
-		}
-
-		const headers = objectHeaders(obj, hash);
-		let status = 200;
-		if (ranged && obj.range && "offset" in obj.range) {
-			const start = obj.range.offset ?? 0;
-			const length = obj.range.length ?? obj.size - start;
-			headers.set("content-range", `bytes ${start}-${start + length - 1}/${obj.size}`);
-			headers.set("content-length", String(length));
-			status = 206;
-		}
-		const resp = new Response(obj.body, { status, headers });
-		if (status === 200) ctx.waitUntil(caches.default.put(edgeKey, resp.clone()));
-		return resp;
-	},
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
+    }
+    const url = new URL(req.url);
+    let path: string;
+    try {
+      path = decodeURIComponent(url.pathname);
+    } catch {
+      return notFound();
+    }
+    if (path.startsWith("/obj/") || path.startsWith("/ref/")) {
+      return serveFile(req, env, path.slice(1));
+    }
+    const cache = caches.default;
+    const cacheKey = new Request(url.toString(), { method: "GET" });
+    const hit = await cache.match(cacheKey);
+    if (hit) {
+      return req.method === "HEAD" ? new Response(null, hit) : hit;
+    }
+    const res = await view(env, path, url);
+    if (res.status < 500 && !res.headers.get("cache-control")?.includes("no-store")) {
+      ctx.waitUntil(cache.put(cacheKey, res.clone()));
+    }
+    return req.method === "HEAD" ? new Response(null, res) : res;
+  },
 } satisfies ExportedHandler<Env>;
 
-// objectKey is where an object is stored in R2: sha256/<ab>/<hash>.
-function objectKey(hash: string): string {
-	return `sha256/${hash.slice(0, 2)}/${hash}`;
+// ---- the store's files ----
+
+async function serveFile(req: Request, env: Env, key: string): Promise<Response> {
+  const m = OBJ.exec(key);
+  if (m ? m[1] !== m[2].slice(0, 2) : !REF.test(key)) {
+    return notFound();
+  }
+  if (req.method === "HEAD") {
+    const o = await env.STORE.head(key);
+    if (!o) return notFound();
+    const h = fileHeaders(o, key);
+    h.set("content-length", String(o.size));
+    return new Response(null, { headers: h });
+  }
+  let o: R2Object | R2ObjectBody | null;
+  try {
+    o = await env.STORE.get(key, { range: req.headers, onlyIf: req.headers });
+  } catch {
+    return new Response("range not satisfiable\n", { status: 416 });
+  }
+  if (!o) return notFound();
+  const h = fileHeaders(o, key);
+  if (!("body" in o)) {
+    return new Response(null, { status: 304, headers: h });
+  }
+  if (req.headers.has("range") && o.range) {
+    const r = o.range as { offset?: number; length?: number; suffix?: number };
+    const start = r.suffix !== undefined ? o.size - r.suffix : (r.offset ?? 0);
+    const length = r.suffix !== undefined ? r.suffix : (r.length ?? o.size - start);
+    h.set("content-range", `bytes ${start}-${start + length - 1}/${o.size}`);
+    h.set("content-length", String(length));
+    return new Response(o.body, { status: 206, headers: h });
+  }
+  h.set("content-length", String(o.size));
+  return new Response(o.body, { headers: h });
 }
 
-// migrate moves an object stored under the old flat key (sha256/<hash>) to objectKey.
-// It costs one HEAD per request while old keys may still exist.
-async function migrate(env: Env, hash: string): Promise<void> {
-	const oldKey = `sha256/${hash}`;
-	if (!(await env.CACHE.head(oldKey))) return;
-	const old = await env.CACHE.get(oldKey);
-	if (!old) return;
-	if (!(await env.CACHE.head(objectKey(hash)))) {
-		const fixed = new FixedLengthStream(old.size);
-		old.body.pipeTo(fixed.writable).catch(() => {});
-		await env.CACHE.put(objectKey(hash), fixed.readable, {
-			sha256: hash, // as on every put: R2 checks the content again
-			httpMetadata: old.httpMetadata,
-			customMetadata: old.customMetadata,
-		});
-	} else {
-		await old.body.cancel();
-	}
-	await env.CACHE.delete(oldKey);
+function fileHeaders(o: R2Object, key: string): Headers {
+  const h = new Headers();
+  o.writeHttpMetadata(h);
+  h.set("etag", o.httpEtag);
+  h.set("accept-ranges", "bytes");
+  h.set("content-type", "application/octet-stream");
+  if (!h.has("cache-control")) {
+    h.set("cache-control", key.startsWith("obj/") ? IMMUTABLE : SHORT);
+  }
+  return h;
 }
 
-// fill downloads the upstream file into R2. It returns an error response, or null on success.
-async function fill(req: Request, url: URL, env: Env, key: string, hash: string): Promise<Response | null> {
-	if (!(await authorized(req, env))) {
-		return unauthorized("not cached; adding content to the cache requires the bearer token\n");
-	}
-	const target = url.searchParams.get("url");
-	if (!target) return text(404, "not cached, and no ?url= to fetch it from\n");
-	let upstreamURL: URL;
-	try {
-		upstreamURL = new URL(target);
-	} catch {
-		return text(400, "bad url\n");
-	}
-	if (upstreamURL.protocol !== "https:" && upstreamURL.protocol !== "http:") return text(400, "url must be http(s)\n");
-	const allowed = (env.ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean);
-	if (allowed.length > 0 && !allowed.includes(upstreamURL.hostname)) {
-		return text(403, `host ${upstreamURL.hostname} is not in ALLOWED_HOSTS\n`);
-	}
+// ---- the view: names routed to objects ----
 
-	// identity: no transparent decompression, so the stored bytes are the file's bytes.
-	const up = await fetch(upstreamURL.toString(), {
-		redirect: "follow",
-		headers: { "accept-encoding": "identity", "user-agent": "forge-mirror" },
-	});
-	if (!up.ok || !up.body) return text(502, `upstream ${target}: ${up.status} ${up.statusText}\n`);
+async function view(env: Env, path: string, url: URL): Promise<Response> {
+  const dir = path.endsWith("/");
+  const parts = path.split("/").filter((p) => p !== "");
+  if (parts.length === 0) {
+    return listing(path, ARCHES.map((a) => a + "/"), SHORT);
+  }
+  const arch = parts[0];
+  if (!ARCHES.includes(arch)) return notFound();
+  let name = arch;
+  let i = 1;
+  if (parts.length > 1 && LAYERS.includes(parts[1])) {
+    name = arch + "/" + parts[1];
+    i = 2;
+  }
+  if (parts.length === i) {
+    if (!dir) return slash(url, SHORT);
+    const tags = await allTags(env, name);
+    const names = [CURRENT + "/", ...Object.keys(tags).sort().reverse().map((t) => t + "/")];
+    if (i === 1) names.push(...LAYERS.map((l) => l + "/"));
+    return listing(path, names, SHORT);
+  }
+  const tag = parts[i];
+  const rest = parts.slice(i + 1);
+  const cc = tag === CURRENT ? SHORT : IMMUTABLE;
+  const idxHash = tag === CURRENT ? await ref(env, `ref/${name}/index`) : await tagIndex(env, name, tag);
+  if (!idxHash) return notFound();
 
-	// R2 needs to know the length of a streamed body. Without Content-Length, buffer.
-	let body: ReadableStream | ArrayBuffer;
-	const len = Number(up.headers.get("content-length"));
-	if (Number.isFinite(len) && len > 0) {
-		const fixed = new FixedLengthStream(len);
-		up.body.pipeTo(fixed.writable).catch(() => {}); // a short read fails the put below
-		body = fixed.readable;
-	} else {
-		const max = Number(env.MAX_BUFFERED_BYTES ?? 100 * 1024 * 1024);
-		body = await up.arrayBuffer();
-		if (body.byteLength > max) return text(502, `upstream sent no Content-Length and more than ${max} bytes\n`);
-	}
-
-	const name = upstreamURL.pathname.split("/").pop() || hash;
-	try {
-		await env.CACHE.put(key, body, {
-			sha256: hash, // R2 rejects the upload if the content doesn't hash to this
-			httpMetadata: {
-				contentType: "application/octet-stream",
-				contentDisposition: `attachment; filename="${name.replace(/["\\]/g, "_")}"`,
-			},
-			customMetadata: { source: target, fetched: new Date().toISOString() },
-		});
-	} catch (e) {
-		return text(502, `not cached: ${target} does not match sha256 ${hash} (${e instanceof Error ? e.message : e})\n`);
-	}
-	return null;
+  if (rest.length === 0) {
+    return dir ? listing(path, ["index.json", "packages/", "logs/"], cc) : slash(url, cc);
+  }
+  if (rest.length === 1 && rest[0] === "index.json") {
+    return redirect(url, idxHash, cc);
+  }
+  if (rest[0] !== "packages" && rest[0] !== "logs") return notFound();
+  if (rest.length > 2) return notFound();
+  const idx = await getJSON<Index>(env, objKey(idxHash));
+  if (!idx?.packages) return new Response("index unreadable\n", { status: 502 });
+  const suffix = rest[0] === "packages" ? ".pkg.tar.zst" : ".log";
+  const byFile = new Map<string, Entry>();
+  for (const [pkg, e] of Object.entries(idx.packages)) {
+    byFile.set(`${pkg}-${e.version}${suffix}`, e);
+  }
+  if (rest.length === 1) {
+    return dir ? listing(path, [...byFile.keys()].sort(), cc) : slash(url, cc);
+  }
+  const e = byFile.get(rest[1]);
+  if (!e) return notFound();
+  if (rest[0] === "packages") {
+    return HASH.test(e.sha256) ? redirect(url, e.sha256, cc) : notFound();
+  }
+  if (!HASH.test(e.key)) return notFound();
+  const recHash = await ref(env, `ref/key/${e.key.slice(0, 2)}/${e.key}`);
+  const rec = recHash ? await getJSON<BuildRecord>(env, objKey(recHash)) : null;
+  // A build's log never changes, but a record may be fetched later (frozen builds).
+  return rec?.log && HASH.test(rec.log) ? redirect(url, rec.log, cc) : notFound();
 }
 
-async function authorized(req: Request, env: Env): Promise<boolean> {
-	const want = (env.FILL_TOKEN_SHA256 ?? "").trim().toLowerCase();
-	if (!/^[0-9a-f]{64}$/.test(want)) return false; // no token configured: read-only mirror
-	const m = /^Bearer (\S+)$/.exec(req.headers.get("authorization") ?? "");
-	if (!m) return false;
-	const got = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(m[1])));
-	const exp = new Uint8Array(want.match(/../g)!.map((b) => parseInt(b, 16)));
-	return crypto.subtle.timingSafeEqual(got, exp); // both 32 bytes
+// The index the tag names, or null: the newest tag set that mentions it decides ("" is a
+// deleted tag), as in forge's repo.Tags.
+async function tagIndex(env: Env, name: string, tag: string): Promise<string | null> {
+  if (!TAG.test(tag) || tag === CURRENT || LAYERS.includes(tag)) return null;
+  let h = await ref(env, `ref/${name}/tags`);
+  for (let n = 0; h && n < MAX_CHAIN; n++) {
+    const ts = await getJSON<TagSet>(env, objKey(h));
+    if (!ts?.tags) return null;
+    if (Object.hasOwn(ts.tags, tag)) {
+      const idx = ts.tags[tag];
+      return HASH.test(idx) ? idx : null;
+    }
+    h = ts.previous && HASH.test(ts.previous) ? ts.previous : null;
+  }
+  return null;
 }
 
-// upload stores a file sent by the client. Like a fill it needs the token, and R2 rejects
-// content that doesn't hash to the name, so a client can't put wrong bytes under a hash.
-async function upload(req: Request, env: Env, key: string, hash: string): Promise<Response> {
-	if (!(await authorized(req, env))) return unauthorized("uploading requires the bearer token\n");
-	if (await env.CACHE.head(key)) return text(200, "already cached\n");
-	const len = Number(req.headers.get("content-length"));
-	if (!req.body || !Number.isFinite(len) || len <= 0) return text(411, "upload needs a Content-Length\n");
-	const name = new URL(req.url).searchParams.get("name") ?? hash;
-	try {
-		await env.CACHE.put(key, req.body, {
-			sha256: hash,
-			httpMetadata: {
-				contentType: "application/octet-stream",
-				contentDisposition: `attachment; filename="${name.replace(/["\\/]/g, "_")}"`,
-			},
-			customMetadata: { source: "upload", fetched: new Date().toISOString() },
-		});
-	} catch (e) {
-		return text(400, `not stored: content does not match sha256 ${hash} (${e instanceof Error ? e.message : e})\n`);
-	}
-	return text(201, "stored\n");
+async function allTags(env: Env, name: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  const seen = new Set<string>();
+  let h = await ref(env, `ref/${name}/tags`);
+  for (let n = 0; h && n < MAX_CHAIN; n++) {
+    const ts = await getJSON<TagSet>(env, objKey(h));
+    if (!ts?.tags) break;
+    for (const [t, idx] of Object.entries(ts.tags)) {
+      if (seen.has(t)) continue;
+      seen.add(t);
+      if (HASH.test(idx)) out[t] = idx;
+    }
+    h = ts.previous && HASH.test(ts.previous) ? ts.previous : null;
+  }
+  return out;
 }
 
-function unauthorized(msg: string): Response {
-	const r = text(401, msg);
-	r.headers.set("www-authenticate", 'Bearer realm="forge-mirror"');
-	return r;
+async function ref(env: Env, key: string): Promise<string | null> {
+  const o = await env.STORE.get(key);
+  if (!o) return null;
+  const h = (await o.text()).trim();
+  return HASH.test(h) ? h : null;
 }
 
-function objectHeaders(obj: R2Object, hash: string): Headers {
-	const h = new Headers();
-	obj.writeHttpMetadata(h);
-	h.set("etag", `"${hash}"`);
-	h.set("cache-control", IMMUTABLE);
-	h.set("accept-ranges", "bytes");
-	h.set("content-length", String(obj.size));
-	h.set("x-content-sha256", hash);
-	return h;
+async function getJSON<T>(env: Env, key: string): Promise<T | null> {
+  const o = await env.STORE.get(key);
+  if (!o) return null;
+  try {
+    return (await o.json()) as T;
+  } catch {
+    return null;
+  }
 }
 
-function text(status: number, body: string): Response {
-	return new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
+function objKey(hash: string): string {
+  return `obj/${hash.slice(0, 2)}/${hash}-0644`;
+}
+
+// ---- responses ----
+
+function redirect(url: URL, hash: string, cc: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: { location: new URL("/" + objKey(hash), url).toString(), "cache-control": cc },
+  });
+}
+
+function slash(url: URL, cc: string): Response {
+  const to = new URL(url.toString());
+  to.pathname += "/";
+  return new Response(null, { status: 301, headers: { location: to.toString(), "cache-control": cc } });
+}
+
+function notFound(): Response {
+  // Never cached: a tag or a publish may make it exist a moment later.
+  return new Response("not found\n", { status: 404, headers: { "cache-control": "no-store" } });
+}
+
+function listing(path: string, names: string[], cc: string): Response {
+  const esc = (s: string) =>
+    s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+  const items = names.map((n) => `<li><a href="${esc(encodeURI(n))}">${esc(n)}</a></li>`).join("\n");
+  const up = path === "/" ? "" : '<li><a href="../">../</a></li>\n';
+  const body = `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>darnix ${esc(path)}</title></head>
+<body><h1>darnix ${esc(path)}</h1>
+<ul>
+${up}${items}
+</ul></body></html>
+`;
+  return new Response(body, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": cc } });
 }
