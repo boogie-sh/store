@@ -35,11 +35,33 @@ Cloudflare's cache sits in front. Behind an HTTP proxy (a discobox), cf's bundle
 client ignores `HTTPS_PROXY`: run it with `NODE_OPTIONS="--import ./proxy.mjs"` (the
 task does).
 
-Push the store to the bucket with rclone (an R2 remote with an S3 API token for it):
+Push the store to the bucket with rclone, as remote `r2`:
 
 ```sh
 forge gc && forge push r2:darnix-store
 ```
+
+The remote's S3 key is an API token that can only read and write this bucket
+(permission groups "Workers R2 Storage Bucket Item Read" and "... Write", on resource
+`com.cloudflare.edge.r2.bucket.<account>_default_darnix-store`), made with
+`cf user tokens create`. R2's access key ID is the token's ID and its secret the
+SHA-256 of the token's value, in `~/.config/rclone/rclone.conf` (never the repository):
+
+```ini
+[r2]
+type = s3
+provider = Cloudflare
+access_key_id = <token id>
+secret_access_key = <sha256 of the token value>
+endpoint = https://<account>.r2.cloudflarestorage.com
+acl = private
+no_check_bucket = true
+sign_accept_encoding = false
+```
+
+`no_check_bucket`: the token can't list or create buckets. `sign_accept_encoding = false`:
+a proxy that rewrites `Accept-Encoding` (a discobox's) breaks the request's signature
+otherwise.
 
 and list the URL in forge.yaml's `stores:`.
 
