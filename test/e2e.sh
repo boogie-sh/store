@@ -1,11 +1,17 @@
 #!/bin/bash
-# End-to-end test: wrangler dev (local workerd + simulated R2) serving a small store made
+# End-to-end test: cf dev (local workerd + simulated R2) serving a small store made
 # here the way forge lays one out: two indexes, a tag chain with a deleted tag, build
 # records and a log.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+edge=$(cd "$(dirname "$0")/.." && pwd)
 port=18872
 work=$(mktemp -d)
+# A copy of the project, so its local state (.cloudflare/state) is the test's own.
+mkdir "$work/proj"
+cp -a "$edge/cloudflare.config.ts" "$edge/package.json" "$edge/tsconfig.json" "$edge/src" "$work/proj/"
+ln -s "$edge/node_modules" "$work/proj/node_modules"
+cd "$work/proj"
+[ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import $edge/proxy.mjs ${NODE_OPTIONS:-}"
 trap 'pkill -P $$ 2>/dev/null; pkill -f -- "--port $port" 2>/dev/null; pkill -f "entry=localhost:$port" 2>/dev/null; rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 if curl -s -o /dev/null "http://127.0.0.1:$port/"; then fail "port $port is in use (a stale wrangler dev?)"; fi
@@ -36,12 +42,12 @@ setref x86_64/index "$idx2"
 setref x86_64/tags "$ts2"
 
 (cd "$store" && find obj ref -type f) | while read -r k; do
-    npx wrangler r2 object put "darnix-store/$k" --file "$store/$k" --local --persist-to "$work/state" >>"$work/seed.log" 2>&1 ||
+    npx cf r2 objects put "$k" --bucket-name darnix-store --file "$store/$k" --local >>"$work/seed.log" 2>&1 ||
         { cat "$work/seed.log"; fail "could not seed $k"; }
 done
-npx wrangler dev --port $port --persist-to "$work/state" >"$work/wrangler.log" 2>&1 &
+npx cf dev -- --port $port >"$work/dev.log" 2>&1 &
 for _ in $(seq 60); do curl -sf "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.5; done
-curl -sf "http://127.0.0.1:$port/" >/dev/null || { cat "$work/wrangler.log"; fail "worker did not start"; }
+curl -sf "http://127.0.0.1:$port/" >/dev/null || { cat "$work/dev.log"; fail "worker did not start"; }
 
 base="http://127.0.0.1:$port"
 code() { curl -s -o "$work/out" -D "$work/hdr" -w '%{http_code}' "$@"; }

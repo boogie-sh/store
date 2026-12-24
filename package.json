@@ -3,13 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "cf dev",
+    "deploy": "cf deploy",
     "test": "bash test/e2e.sh",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "types": "cf workers types"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261214.1",
+    "cf": "^1.4.0",
     "typescript": "^7.0.2",
     "wrangler": "^4.173.1"
   }

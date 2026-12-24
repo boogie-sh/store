@@ -20,17 +20,22 @@ Every file is `application/octet-stream`. `forge push` sets each object's
 
 ## Deploy
 
+With Cloudflare's `cf` CLI (a dev dependency; `wrangler` stays only because `cf dev` runs
+its local server):
+
 ```sh
 npm install
-npx wrangler login                      # or export CLOUDFLARE_API_TOKEN
-npx wrangler r2 bucket create darnix-store
-npx wrangler deploy                     # task edge:deploy
+npx cf auth login                       # device code: approve it in a browser anywhere
+npx cf deploy                           # task edge:deploy; creates the R2 bucket the first time
 ```
 
-It is then at `https://darnix-store.<subdomain>.workers.dev`. For a domain of your own, add
-a route or custom domain for the Worker in `wrangler.jsonc` (`"routes"`), so Cloudflare's
-cache sits in front. Push the store to the bucket with rclone (an R2 remote with an S3
-API token for it):
+Deployed (2026-12-24) on the Obot AI account at `https://darnix-store.acorn-io.workers.dev`.
+For a domain of its own, route it to the Worker in `cloudflare.config.ts`, so
+Cloudflare's cache sits in front. Behind an HTTP proxy (a discobox), cf's bundled HTTP
+client ignores `HTTPS_PROXY`: run it with `NODE_OPTIONS="--import ./proxy.mjs"` (the
+task does).
+
+Push the store to the bucket with rclone (an R2 remote with an S3 API token for it):
 
 ```sh
 forge gc && forge push r2:darnix-store
@@ -40,5 +45,5 @@ and list the URL in forge.yaml's `stores:`.
 
 ## Test
 
-`npm test` (`task edge:test`) runs `wrangler dev` (local workerd, simulated R2) on a small
+`npm test` (`task edge:test`) runs `cf dev` (local workerd, simulated R2) on a small
 store laid out as forge lays one out, and checks every route above.
