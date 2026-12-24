@@ -28,6 +28,7 @@ const LAYERS = ["user"];
 const CURRENT = "current";
 const TAG = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
 const MAX_CHAIN = 10000;
+const MAX_LISTING = 20000; // entries in one store listing (an obj/<xx>/ shard has a few hundred)
 
 interface Entry {
   version: string;
@@ -60,7 +61,7 @@ export default {
     } catch {
       return notFound();
     }
-    if (path.startsWith("/obj/") || path.startsWith("/ref/")) {
+    if ((path.startsWith("/obj/") || path.startsWith("/ref/")) && !path.endsWith("/")) {
       return serveFile(req, env, path.slice(1));
     }
     const cache = caches.default;
@@ -132,7 +133,10 @@ async function view(env: Env, path: string, url: URL): Promise<Response> {
   const dir = path.endsWith("/");
   const parts = path.split("/").filter((p) => p !== "");
   if (parts.length === 0) {
-    return listing(path, ARCHES.map((a) => a + "/"), SHORT);
+    return listing(path, [...ARCHES.map((a) => a + "/"), "obj/", "ref/"], SHORT);
+  }
+  if (parts[0] === "obj" || parts[0] === "ref") {
+    return dir ? storeListing(env, path) : slash(url, SHORT);
   }
   const arch = parts[0];
   if (!ARCHES.includes(arch)) return notFound();
@@ -183,6 +187,26 @@ async function view(env: Env, path: string, url: URL): Promise<Response> {
   const rec = recHash ? await getJSON<BuildRecord>(env, objKey(recHash)) : null;
   // A build's log never changes, but a record may be fetched later (frozen builds).
   return rec?.log && HASH.test(rec.log) ? redirect(url, rec.log, cc) : notFound();
+}
+
+// A directory of the store's own files (obj/, obj/<xx>/, ref/...), as the bucket has
+// them: its subdirectories, then its files with their sizes.
+async function storeListing(env: Env, path: string): Promise<Response> {
+  const prefix = path.slice(1);
+  if (!/^(obj|ref)\/([A-Za-z0-9_+-][A-Za-z0-9._+-]*\/)*$/.test(prefix)) return notFound();
+  const dirs: string[] = [];
+  const sizes = new Map<string, number>();
+  let cursor: string | undefined;
+  do {
+    const page = await env.STORE.list({ prefix, delimiter: "/", cursor, limit: 1000 });
+    for (const d of page.delimitedPrefixes) dirs.push(d.slice(prefix.length));
+    for (const o of page.objects) sizes.set(o.key.slice(prefix.length), o.size);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor && dirs.length + sizes.size < MAX_LISTING);
+  if (dirs.length === 0 && sizes.size === 0 && prefix !== "obj/" && prefix !== "ref/") {
+    return notFound();
+  }
+  return listing(path, [...dirs.sort(), ...[...sizes.keys()].sort()], SHORT, sizes);
 }
 
 // The index the tag names, or null: the newest tag set that mentions it decides ("" is a
@@ -256,10 +280,16 @@ function notFound(): Response {
   return new Response("not found\n", { status: 404, headers: { "cache-control": "no-store" } });
 }
 
-function listing(path: string, names: string[], cc: string): Response {
+function listing(path: string, names: string[], cc: string, sizes?: Map<string, number>): Response {
   const esc = (s: string) =>
     s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-  const items = names.map((n) => `<li><a href="${esc(encodeURI(n))}">${esc(n)}</a></li>`).join("\n");
+  const items = names
+    .map((n) => {
+      const size = sizes?.get(n);
+      const tail = size === undefined ? "" : ` <small>${size.toLocaleString("en-US")}</small>`;
+      return `<li><a href="${esc(encodeURI(n))}">${esc(n)}</a>${tail}</li>`;
+    })
+    .join("\n");
   const up = path === "/" ? "" : '<li><a href="../">../</a></li>\n';
   const body = `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>darnix ${esc(path)}</title></head>

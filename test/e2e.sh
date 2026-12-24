@@ -71,7 +71,7 @@ cmp -s "$work/out" <(tail -c +101 "$work/foo1" | head -c 100) || fail "range con
 [ "$(code "$base/ref/x86_64/index")" = 200 ] || fail "ref should be 200"
 [ "$(cat "$work/out")" = "$idx2" ] || fail "ref content"
 [ "$(hdr cache-control)" = "public, max-age=60" ] || fail "ref cache-control: $(hdr cache-control)"
-[ "$(code "$base/ref/../obj")" = 404 ] || fail "ref with .. should be 404"
+[ "$(code "$base/ref/..%2Fobj")" = 404 ] || fail "ref with .. should be 404"
 [ "$(code -X PUT --data-binary x "$(obj "$pkg1")")" = 405 ] || fail "PUT should be 405"
 
 # Routed names: tags for good, current for a minute.
@@ -106,6 +106,26 @@ if grep -q '>old/' "$work/out"; then fail "a deleted tag is listed"; fi
 grep -q 'foo-2.0-1.pkg.tar.zst' "$work/out" || fail "package listing: $(cat "$work/out")"
 [ "$(code "$base/")" = 200 ] || fail "root listing should be 200"
 grep -q '>aarch64/<' "$work/out" || fail "root listing: $(cat "$work/out")"
+for d in obj ref; do
+    grep -q ">$d/<" "$work/out" || fail "root listing lacks $d/: $(cat "$work/out")"
+done
+# The store's own files, as the bucket has them.
+[ "$(code "$base/obj")" = 301 ] || fail "obj without / should redirect"
+[ "$(code "$base/obj/")" = 200 ] || fail "obj listing should be 200"
+grep -q ">${pkg1:0:2}/<" "$work/out" || fail "obj listing lacks shard ${pkg1:0:2}: $(cat "$work/out")"
+[ "$(code "$base/obj/${pkg1:0:2}/")" = 200 ] || fail "shard listing should be 200"
+grep -q ">$pkg1-0644</a> <small>300,000</small>" "$work/out" || fail "shard listing lacks $pkg1 and its size: $(cat "$work/out")"
+[ "$(hdr cache-control)" = "public, max-age=60" ] || fail "store listing cache-control: $(hdr cache-control)"
+[ "$(code "$base/ref/")" = 200 ] || fail "ref listing should be 200"
+for d in x86_64 key; do
+    grep -q ">$d/<" "$work/out" || fail "ref listing lacks $d/: $(cat "$work/out")"
+done
+[ "$(code "$base/ref/x86_64/")" = 200 ] || fail "ref/x86_64 listing should be 200"
+for f in index tags; do
+    grep -q ">$f</a>" "$work/out" || fail "ref/x86_64 listing lacks $f: $(cat "$work/out")"
+done
+[ "$(code "$base/obj/zz/")" = 404 ] || fail "an empty directory should be 404"
+[ "$(code "$base/ref/..%2F")" = 404 ] || fail "a listing of ref/../ should be 404"
 
 # Push: only with the token; objects only under names they hash to; refs only to objects
 # that are here.
