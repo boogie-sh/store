@@ -2,14 +2,15 @@
 // (see README "Repositories" and PLAN "The published store").
 //
 //   /obj/<xx>/<sha256>-<mode>, /ref/...      the store's own files, as they are on disk
-//   /<arch>/[<layer>/]<tag>/index.json       redirect to the tag's index object
+//   /<arch>/[<layer>/]<tag>/index.json       the tag's index (served under that name)
 //   /<arch>/[<layer>/]<tag>/packages/<name>-<version>.pkg.tar.zst
 //   /<arch>/[<layer>/]<tag>/logs/<name>-<version>.log
 //   /<arch>/[<layer>/]current/...            the same for the current index
 //   directories (ending in /)                listings, for people
 //
-// Tags never move, so what a tag resolves to is cached for good; "current" moves, so for
-// a minute.
+// A routed name is the object itself, not a redirect to it, so it is saved under its own
+// name (index.json, not a hash). Tags never move, so what a tag names is cached for good;
+// "current" moves, so for a minute.
 //
 // forge push writes through /push/ (see push.ts), with a bearer token whose sha256 is the
 // PUSH_TOKEN_SHA256 secret; without that secret nothing writes.
@@ -70,7 +71,13 @@ export default {
     if (hit) {
       return req.method === "HEAD" ? new Response(null, hit) : hit;
     }
-    const res = await view(env, path, url);
+    const got = await view(env, path, url);
+    if (!(got instanceof Response)) {
+      // A named file: its bytes under its name, with its type (never a redirect to the
+      // object, which a browser would save under the hash).
+      return serveObject(req, env, objKey(got.hash), got.cc, got.type);
+    }
+    const res = got;
     if (res.status < 500 && !res.headers.get("cache-control")?.includes("no-store")) {
       ctx.waitUntil(cache.put(cacheKey, res.clone()));
     }
@@ -85,10 +92,16 @@ async function serveFile(req: Request, env: Env, key: string): Promise<Response>
   if (m ? m[1] !== m[2].slice(0, 2) : !REF.test(key)) {
     return notFound();
   }
+  return serveObject(req, env, key);
+}
+
+// serveObject serves the bucket's key: Range, conditional requests and HEAD. cc and type
+// override the stored Cache-Control and the default octet-stream type.
+async function serveObject(req: Request, env: Env, key: string, cc?: string, type?: string): Promise<Response> {
   if (req.method === "HEAD") {
     const o = await env.STORE.head(key);
     if (!o) return notFound();
-    const h = fileHeaders(o, key);
+    const h = fileHeaders(o, key, cc, type);
     h.set("content-length", String(o.size));
     return new Response(null, { headers: h });
   }
@@ -99,7 +112,7 @@ async function serveFile(req: Request, env: Env, key: string): Promise<Response>
     return new Response("range not satisfiable\n", { status: 416 });
   }
   if (!o) return notFound();
-  const h = fileHeaders(o, key);
+  const h = fileHeaders(o, key, cc, type);
   if (!("body" in o)) {
     return new Response(null, { status: 304, headers: h });
   }
@@ -115,13 +128,15 @@ async function serveFile(req: Request, env: Env, key: string): Promise<Response>
   return new Response(o.body, { headers: h });
 }
 
-function fileHeaders(o: R2Object, key: string): Headers {
+function fileHeaders(o: R2Object, key: string, cc?: string, type?: string): Headers {
   const h = new Headers();
   o.writeHttpMetadata(h);
   h.set("etag", o.httpEtag);
   h.set("accept-ranges", "bytes");
-  h.set("content-type", "application/octet-stream");
-  if (!h.has("cache-control")) {
+  h.set("content-type", type ?? "application/octet-stream");
+  if (cc) {
+    h.set("cache-control", cc);
+  } else if (!h.has("cache-control")) {
     h.set("cache-control", key.startsWith("obj/") ? IMMUTABLE : SHORT);
   }
   return h;
@@ -129,7 +144,14 @@ function fileHeaders(o: R2Object, key: string): Headers {
 
 // ---- the view: names routed to objects ----
 
-async function view(env: Env, path: string, url: URL): Promise<Response> {
+// A file the view names: an object, served under the view's name.
+interface Named {
+  hash: string;
+  cc: string;
+  type: string;
+}
+
+async function view(env: Env, path: string, url: URL): Promise<Response | Named> {
   const dir = path.endsWith("/");
   const parts = path.split("/").filter((p) => p !== "");
   if (parts.length === 0) {
@@ -163,7 +185,7 @@ async function view(env: Env, path: string, url: URL): Promise<Response> {
     return dir ? listing(path, ["index.json", "packages/", "logs/"], cc) : slash(url, cc);
   }
   if (rest.length === 1 && rest[0] === "index.json") {
-    return redirect(url, idxHash, cc);
+    return { hash: idxHash, cc, type: "application/json" };
   }
   if (rest[0] !== "packages" && rest[0] !== "logs") return notFound();
   if (rest.length > 2) return notFound();
@@ -180,13 +202,13 @@ async function view(env: Env, path: string, url: URL): Promise<Response> {
   const e = byFile.get(rest[1]);
   if (!e) return notFound();
   if (rest[0] === "packages") {
-    return HASH.test(e.sha256) ? redirect(url, e.sha256, cc) : notFound();
+    return HASH.test(e.sha256) ? { hash: e.sha256, cc, type: "application/octet-stream" } : notFound();
   }
   if (!HASH.test(e.key)) return notFound();
   const recHash = await ref(env, `ref/key/${e.key.slice(0, 2)}/${e.key}`);
   const rec = recHash ? await getJSON<BuildRecord>(env, objKey(recHash)) : null;
   // A build's log never changes, but a record may be fetched later (frozen builds).
-  return rec?.log && HASH.test(rec.log) ? redirect(url, rec.log, cc) : notFound();
+  return rec?.log && HASH.test(rec.log) ? { hash: rec.log, cc, type: "text/plain; charset=utf-8" } : notFound();
 }
 
 // A directory of the store's own files (obj/, obj/<xx>/, ref/...), as the bucket has
@@ -261,13 +283,6 @@ async function getJSON<T>(env: Env, key: string): Promise<T | null> {
 }
 
 // ---- responses ----
-
-function redirect(url: URL, hash: string, cc: string): Response {
-  return new Response(null, {
-    status: 302,
-    headers: { location: new URL("/" + objKey(hash), url).toString(), "cache-control": cc },
-  });
-}
 
 function slash(url: URL, cc: string): Response {
   const to = new URL(url.toString());

@@ -8,15 +8,15 @@ for whoever has the push token.
 |---|---|
 | `GET /obj/<xx>/<sha256>-<mode>` | the object; Range, ETag and conditional requests; cached for good |
 | `GET /ref/...` | a ref (the current index, the tag chain, build records by key); cached for a minute |
-| `GET /<arch>/<tag>/index.json` | `302` to the index object the tag names; cached for good (tags never move) |
-| `GET /<arch>/<tag>/packages/<name>-<version>.pkg.tar.zst` | `302` to the package object |
-| `GET /<arch>/<tag>/logs/<name>-<version>.log` | `302` to its build log, if the store has it |
+| `GET /<arch>/<tag>/index.json` | the index the tag names (`application/json`), under that name; cached for good (tags never move) |
+| `GET /<arch>/<tag>/packages/<name>-<version>.pkg.tar.zst` | the package file; Range and HEAD as for objects |
+| `GET /<arch>/<tag>/logs/<name>-<version>.log` | its build log (`text/plain`), if the store has it |
 | `GET /<arch>/current/...` | the same for the current index; cached for a minute |
 | `GET /<arch>/<layer>/<tag>/...` | the same for a layer's indexes (`user`) |
-| a directory, ending in `/` (`/`, `/<arch>/`, `/<arch>/<tag>/packages/`) | an HTML listing |
+| a directory, ending in `/` (`/`, `/<arch>/`, `/<arch>/<tag>/packages/`, `/obj/`, `/obj/<xx>/`, `/ref/...`) | an HTML listing (the store's own: what the bucket holds, with sizes) |
 | anything else, an unknown tag, a deleted one | `404`, never cached (a publish may make it exist) |
 
-Every file is `application/octet-stream`. `forge push` sets each object's
+Objects and refs are `application/octet-stream`; named files have their own type. `forge push` sets each object's
 `Cache-Control` when it uploads; the Worker uses the same values when one is missing.
 
 ## Push
