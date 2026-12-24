@@ -9,21 +9,24 @@
 //   directories (ending in /)                listings, for people
 //
 // Tags never move, so what a tag resolves to is cached for good; "current" moves, so for
-// a minute. Nothing here writes: forge push uploads with rclone.
+// a minute.
+//
+// forge push writes through /push/ (see push.ts), with a bearer token whose sha256 is the
+// PUSH_TOKEN_SHA256 secret; without that secret nothing writes.
+
+import { HASH, IMMUTABLE, OBJ, REF, SHORT, objKey } from "./names";
+import { push } from "./push";
 
 export interface Env {
   STORE: R2Bucket;
+  // Lowercase hex sha256 of the push token. Unset: read-only.
+  PUSH_TOKEN_SHA256?: string;
 }
 
 const ARCHES = ["x86_64", "aarch64"];
 const LAYERS = ["user"];
 const CURRENT = "current";
-const IMMUTABLE = "public, max-age=31536000, immutable";
-const SHORT = "public, max-age=60";
-const HASH = /^[0-9a-f]{64}$/;
 const TAG = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
-const OBJ = /^obj\/([0-9a-f]{2})\/([0-9a-f]{64})-[0-7]{4}$/;
-const REF = /^ref(\/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+$/;
 const MAX_CHAIN = 10000;
 
 interface Entry {
@@ -44,6 +47,9 @@ interface BuildRecord {
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (new URL(req.url).pathname.startsWith("/push/")) {
+      return push(req, env);
+    }
     if (req.method !== "GET" && req.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
     }
@@ -228,10 +234,6 @@ async function getJSON<T>(env: Env, key: string): Promise<T | null> {
   } catch {
     return null;
   }
-}
-
-function objKey(hash: string): string {
-  return `obj/${hash.slice(0, 2)}/${hash}-0644`;
 }
 
 // ---- responses ----

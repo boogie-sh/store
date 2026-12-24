@@ -1,7 +1,8 @@
 # darnix-store
 
 The served store: a Cloudflare Worker in front of the R2 bucket that `forge push` fills
-(see the main README, "Repositories"). It only reads.
+(see the main README, "Repositories"). It reads for everyone, and writes under `/push/`
+for whoever has the push token.
 
 | Request | Result |
 |---|---|
@@ -17,6 +18,29 @@ The served store: a Cloudflare Worker in front of the R2 bucket that `forge push
 
 Every file is `application/octet-stream`. `forge push` sets each object's
 `Cache-Control` when it uploads; the Worker uses the same values when one is missing.
+
+## Push
+
+`forge push https://darnix-store...` (forge.yaml's `publish.to`) writes through
+`src/push.ts`. Every request needs `Authorization: Bearer <push token>`; the Worker holds
+only the token's sha256 (secret `PUSH_TOKEN_SHA256`; without it, `/push/` answers 401).
+
+| Request | Does |
+|---|---|
+| `POST /push/list` `{prefix: "obj/<xx>/", cursor}` | one page of a shard's object names (forge lists once per machine) |
+| `POST /push/objects` (a tar) | stores each file, named `obj/<xx>/<sha256>-<mode>` (up to 16 MiB each) |
+| `PUT /push/obj/<xx>/<sha256>-<mode>` | stores one object (up to the 100 MB request limit) |
+| `POST /push/mpu/create?key=`, `PUT /push/mpu/part?key=&uploadId=&part=N`, `POST /push/mpu/complete?key=&uploadId=` | a bigger object in parts: they go to a staging key, and complete copies it to its name |
+| `POST /push/refs` `{refs: {"ref/...": "<sha256>"}}` | writes refs (up to 500), all refused if one names an object that is not there |
+
+Every object is stored with R2 checking it against the sha256 in its name, so nothing
+lands under a name it doesn't hash to; a multipart upload is checked as it is copied
+from staging. Objects get `Cache-Control: public, max-age=31536000, immutable`, refs
+`public, max-age=60`. Nothing is ever deleted.
+
+`./new-push-token` makes a token, sets the secret to its sha256 and writes the token to
+`~/.config/forge/push-token` (mode 0600), where forge finds it (or set
+`FORGE_PUSH_TOKEN`). Running it again replaces the token.
 
 ## Deploy
 
@@ -35,8 +59,8 @@ Cloudflare's cache sits in front. Behind an HTTP proxy (a discobox), cf's bundle
 client ignores `HTTPS_PROXY`: run it with `NODE_OPTIONS="--import ./proxy.mjs"` (the
 task does).
 
-`forge publish` pushes the store to the bucket with rclone, as remote `r2` (forge.yaml's
-`publish.to: r2:darnix-store`; `forge push` alone retries a push).
+`forge push r2:darnix-store` still works, with rclone (a remote `r2`); it is slow for a
+store of many small objects (one request each), so `publish.to` is the Worker.
 
 The remote's S3 key is an API token that can only read and write this bucket
 (permission groups "Workers R2 Storage Bucket Item Read" and "... Write", on resource
@@ -63,4 +87,5 @@ otherwise.
 ## Test
 
 `npm test` (`task edge:test`) runs `cf dev` (local workerd, simulated R2) on a small
-store laid out as forge lays one out, and checks every route above.
+store laid out as forge lays one out, and checks every route above, the push ones with a
+test token (`.dev.vars`).

@@ -1,0 +1,17 @@
+#!/bin/sh
+# new-push-token: make a fresh push token for the served store and give the Worker only
+# its sha256 (the PUSH_TOKEN_SHA256 secret). The token goes to ~/.config/forge/push-token
+# (mode 0600), where forge push finds it (or put it in FORGE_PUSH_TOKEN). Running this
+# again replaces the token: the old one stops working at once.
+set -eu
+cd "$(dirname "$0")"
+[ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import ./proxy.mjs ${NODE_OPTIONS:-}"
+dir=${XDG_CONFIG_HOME:-$HOME/.config}/forge
+mkdir -p "$dir"
+umask 077
+token=$(openssl rand -hex 32)
+npx cf workers secrets update PUSH_TOKEN_SHA256 --worker darnix-store --type secret_text \
+    --text "$(printf %s "$token" | sha256sum | cut -d' ' -f1)" >/dev/null
+printf '%s\n' "$token" > "$dir/push-token.tmp"
+mv "$dir/push-token.tmp" "$dir/push-token"
+echo "push token saved in $dir/push-token"

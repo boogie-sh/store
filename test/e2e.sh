@@ -9,6 +9,8 @@ work=$(mktemp -d)
 # A copy of the project, so its local state (.cloudflare/state) is the test's own.
 mkdir "$work/proj"
 cp -a "$edge/cloudflare.config.ts" "$edge/package.json" "$edge/tsconfig.json" "$edge/src" "$work/proj/"
+token=test-push-token
+printf 'PUSH_TOKEN_SHA256=%s\n' "$(printf %s "$token" | sha256sum | cut -d' ' -f1)" > "$work/proj/.dev.vars"
 ln -s "$edge/node_modules" "$work/proj/node_modules"
 cd "$work/proj"
 [ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import $edge/proxy.mjs ${NODE_OPTIONS:-}"
@@ -104,4 +106,70 @@ if grep -q '>old/' "$work/out"; then fail "a deleted tag is listed"; fi
 grep -q 'foo-2.0-1.pkg.tar.zst' "$work/out" || fail "package listing: $(cat "$work/out")"
 [ "$(code "$base/")" = 200 ] || fail "root listing should be 200"
 grep -q '>aarch64/<' "$work/out" || fail "root listing: $(cat "$work/out")"
+
+# Push: only with the token; objects only under names they hash to; refs only to objects
+# that are here.
+auth=(-H "authorization: Bearer $token")
+pcode() { curl -s -o "$work/out" -w '%{http_code}' "$@"; }
+mkobj() { # mkobj FILE: its object key
+    local h; h=$(sha256sum "$1" | cut -d' ' -f1); echo "obj/${h:0:2}/$h-0644"
+}
+head -c 5000 /dev/urandom > "$work/p1"; k1=$(mkobj "$work/p1")
+[ "$(pcode -X PUT --data-binary @"$work/p1" "$base/push/$k1")" = 401 ] || fail "push without a token should be 401"
+[ "$(pcode "${auth[@]}" -X PUT --data-binary @"$work/foo2" "$base/push/$k1")" = 400 ] || fail "an object under another's name should be 400"
+[ "$(code "$base/$k1")" = 404 ] || fail "a refused object is there"
+[ "$(pcode "${auth[@]}" -X PUT --data-binary @"$work/p1" "$base/push/$k1")" = 200 ] || fail "PUT object: $(cat "$work/out")"
+same() { [ "$(code "$1")" = 200 ] && cmp -s "$work/out" "$2"; } # same URL FILE: it serves that file
+same "$base/$k1" "$work/p1" || fail "pushed object content"
+[ "$(hdr cache-control)" = "public, max-age=31536000, immutable" ] || fail "pushed object cache-control: $(hdr cache-control)"
+
+# A tar of objects, laid out as the store is.
+mkdir -p "$work/t"
+for i in 1 2 3; do
+    head -c $((i * 700)) /dev/urandom > "$work/t$i"; k=$(mkobj "$work/t$i")
+    mkdir -p "$work/t/$(dirname "$k")"; cp "$work/t$i" "$work/t/$k"
+done
+tar --format=ustar -cf "$work/good.tar" -C "$work/t" obj
+[ "$(pcode "${auth[@]}" --data-binary @"$work/good.tar" "$base/push/objects")" = 200 ] || fail "tar push: $(cat "$work/out")"
+grep -q '"stored":3' "$work/out" || fail "tar push stored: $(cat "$work/out")"
+for i in 1 2 3; do
+    same "$base/$(mkobj "$work/t$i")" "$work/t$i" || fail "tar object $i"
+done
+rm -rf "$work/t"
+bad=obj/aa/$(printf 'a%.0s' $(seq 64))-0644; mkdir -p "$work/t/obj/aa"; cp "$work/foo2" "$work/t/$bad"
+tar --format=ustar -cf "$work/bad.tar" -C "$work/t" "$bad"
+[ "$(pcode "${auth[@]}" --data-binary @"$work/bad.tar" "$base/push/objects")" = 400 ] || fail "a tar with a lying name should be 400"
+
+# Listing a shard.
+s=${k1:4:2}
+[ "$(pcode "${auth[@]}" --data-binary "{\"prefix\":\"obj/$s/\"}" "$base/push/list")" = 200 ] || fail "list: $(cat "$work/out")"
+grep -q "$k1" "$work/out" || fail "list lacks $k1: $(cat "$work/out")"
+
+# A big object in parts (R2's minimum part is 5 MiB), and one whose parts lie.
+head -c $((6 << 20)) /dev/urandom > "$work/big"; kb=$(mkobj "$work/big")
+mpu() { # mpu KEY FILE: create, two parts, complete; prints the complete's status
+    local key=$1 file=$2 id e1 e2
+    pcode "${auth[@]}" -X POST "$base/push/mpu/create?key=$key" >/dev/null
+    id=$(sed 's/.*"uploadId":"\([^"]*\)".*/\1/' "$work/out")
+    head -c $((5 << 20)) "$file" > "$work/part1"; tail -c +$(((5 << 20) + 1)) "$file" > "$work/part2"
+    pcode "${auth[@]}" -X PUT --data-binary @"$work/part1" "$base/push/mpu/part?key=$key&uploadId=$id&part=1" >/dev/null
+    e1=$(sed 's/.*"etag":"\([^"]*\)".*/\1/' "$work/out")
+    pcode "${auth[@]}" -X PUT --data-binary @"$work/part2" "$base/push/mpu/part?key=$key&uploadId=$id&part=2" >/dev/null
+    e2=$(sed 's/.*"etag":"\([^"]*\)".*/\1/' "$work/out")
+    pcode "${auth[@]}" --data-binary "{\"parts\":[{\"partNumber\":1,\"etag\":\"$e1\"},{\"partNumber\":2,\"etag\":\"$e2\"}]}" \
+        "$base/push/mpu/complete?key=$key&uploadId=$id"
+}
+[ "$(mpu "$kb" "$work/big")" = 200 ] || fail "multipart: $(cat "$work/out")"
+same "$base/$kb" "$work/big" || fail "multipart object content"
+head -c $((6 << 20)) /dev/urandom > "$work/big2"; kb2=$(mkobj "$work/big2")
+[ "$(mpu "$kb2" "$work/big")" = 400 ] || fail "multipart under another's name should be 400"
+[ "$(code "$base/$kb2")" = 404 ] || fail "a refused multipart object is there"
+
+# Refs: only to objects that are here.
+h1=$(sha256sum "$work/p1" | cut -d' ' -f1)
+[ "$(pcode "${auth[@]}" --data-binary "{\"refs\":{\"ref/x86_64/test\":\"$(printf 'b%.0s' $(seq 64))\"}}" "$base/push/refs")" = 409 ] || fail "a ref to a missing object should be 409"
+[ "$(pcode "${auth[@]}" --data-binary "{\"refs\":{\"obj/x\":\"$h1\"}}" "$base/push/refs")" = 400 ] || fail "a ref outside ref/ should be 400"
+[ "$(pcode "${auth[@]}" --data-binary "{\"refs\":{\"ref/x86_64/test\":\"$h1\"}}" "$base/push/refs")" = 200 ] || fail "ref push: $(cat "$work/out")"
+[ "$(code "$base/ref/x86_64/test")" = 200 ] && [ "$(cat "$work/out")" = "$h1" ] || fail "pushed ref: $(cat "$work/out")"
+[ "$(hdr cache-control)" = "public, max-age=60" ] || fail "pushed ref cache-control: $(hdr cache-control)"
 echo "PASS"
