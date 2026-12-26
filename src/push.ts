@@ -1,6 +1,9 @@
 // forge push's side of the served store: writing objects and refs, only ever adding (see
-// README "Push"). Every request needs the push token (Authorization: Bearer); the Worker
-// keeps only its sha256 (PUSH_TOKEN_SHA256). Objects are checked against their names by
+// README "Push"). Every request needs a token (Authorization: Bearer); the Worker keeps
+// only sha256s. The push token (PUSH_TOKEN_SHA256) writes objects and refs. A builder
+// token (one line of BUILDER_TOKENS_SHA256 each: "<sha256> <name>") writes objects only:
+// federated builders (PLAN "Federated builders") send what they built, and only the
+// coordinator, with the push token, makes it reachable. Objects are checked against their names by
 // R2 itself (put's sha256 option), so nothing lands under a name it doesn't hash to. A
 // ref is written only if the object it names is already here, so a reader never meets a
 // ref to a missing object.
@@ -23,7 +26,8 @@ const PUT_CONCURRENCY = 16;
 const MAX_REFS = 500;
 
 export async function push(req: Request, env: Env): Promise<Response> {
-  if (!(await authorized(req, env))) {
+  const who = await authorized(req, env);
+  if (!who) {
     return json(401, { error: "push needs a valid token" });
   }
   const url = new URL(req.url);
@@ -33,7 +37,10 @@ export async function push(req: Request, env: Env): Promise<Response> {
     if (req.method === "POST" && path === "/push/objects") return await objects(req, env);
     if (req.method === "PUT" && path.startsWith("/push/obj/")) return await putOne(req, env, path.slice("/push/".length));
     if (path.startsWith("/push/mpu/")) return await multipart(req, env, url);
-    if (req.method === "POST" && path === "/push/refs") return await refs(req, env);
+    if (req.method === "POST" && path === "/push/refs") {
+      if (who !== PUSHER) return json(403, { error: `${who}: a builder token writes objects only` });
+      return await refs(req, env);
+    }
   } catch (e) {
     if (e instanceof BadRequest) return json(400, { error: e.message });
     throw e;
@@ -43,14 +50,28 @@ export async function push(req: Request, env: Env): Promise<Response> {
 
 class BadRequest extends Error {}
 
-async function authorized(req: Request, env: Env): Promise<boolean> {
-  const want = (env.PUSH_TOKEN_SHA256 ?? "").trim().toLowerCase();
-  if (!HASH.test(want)) return false; // no token configured: read-only
+// PUSHER is who holds the push token; a builder is the name its line gives.
+const PUSHER = "push token";
+
+// authorized is who the request's token is (PUSHER or a builder's name), or null.
+// Neither secret set: read-only.
+async function authorized(req: Request, env: Env): Promise<string | null> {
   const m = /^Bearer (\S+)$/.exec(req.headers.get("authorization") ?? "");
-  if (!m) return false;
+  if (!m) return null;
   const got = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(m[1])));
-  const exp = new Uint8Array(want.match(/../g)!.map((b) => parseInt(b, 16)));
-  return crypto.subtle.timingSafeEqual(got, exp); // both 32 bytes
+  const tokens: [string, string][] = [[(env.PUSH_TOKEN_SHA256 ?? "").trim(), PUSHER]];
+  for (const line of (env.BUILDER_TOKENS_SHA256 ?? "").split("\n")) {
+    const [hash, name] = line.trim().split(/\s+/);
+    if (hash) tokens.push([hash, `builder ${name || "?"}`]);
+  }
+  let who: string | null = null;
+  for (const [hash, name] of tokens) {
+    const want = hash.toLowerCase();
+    if (!HASH.test(want)) continue;
+    const exp = new Uint8Array(want.match(/../g)!.map((b) => parseInt(b, 16)));
+    if (crypto.subtle.timingSafeEqual(got, exp) && who === null) who = name; // both 32 bytes; compare all
+  }
+  return who;
 }
 
 // ---- listing ----

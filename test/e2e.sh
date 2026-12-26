@@ -10,7 +10,11 @@ work=$(mktemp -d)
 mkdir "$work/proj"
 cp -a "$edge/cloudflare.config.ts" "$edge/package.json" "$edge/tsconfig.json" "$edge/src" "$work/proj/"
 token=test-push-token
-printf 'PUSH_TOKEN_SHA256=%s\n' "$(printf %s "$token" | sha256sum | cut -d' ' -f1)" > "$work/proj/.dev.vars"
+btoken=test-builder-token
+{
+    printf 'PUSH_TOKEN_SHA256=%s\n' "$(printf %s "$token" | sha256sum | cut -d' ' -f1)"
+    printf 'BUILDER_TOKENS_SHA256="none\\n%s box1"\n' "$(printf %s "$btoken" | sha256sum | cut -d' ' -f1)"
+} > "$work/proj/.dev.vars"
 ln -s "$edge/node_modules" "$work/proj/node_modules"
 cd "$work/proj"
 [ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import $edge/proxy.mjs ${NODE_OPTIONS:-}"
@@ -201,4 +205,15 @@ h1=$(sha256sum "$work/p1" | cut -d' ' -f1)
 [ "$(pcode "${auth[@]}" --data-binary "{\"refs\":{\"ref/x86_64/test\":\"$h1\"}}" "$base/push/refs")" = 200 ] || fail "ref push: $(cat "$work/out")"
 [ "$(code "$base/ref/x86_64/test")" = 200 ] && [ "$(cat "$work/out")" = "$h1" ] || fail "pushed ref: $(cat "$work/out")"
 [ "$(hdr cache-control)" = "public, max-age=60" ] || fail "pushed ref cache-control: $(hdr cache-control)"
+
+# A builder token writes objects, never refs.
+bauth=(-H "authorization: Bearer $btoken")
+head -c 2000 /dev/urandom > "$work/b1"; kb1=$(mkobj "$work/b1"); hb1=$(sha256sum "$work/b1" | cut -d' ' -f1)
+[ "$(pcode "${bauth[@]}" -X PUT --data-binary @"$work/b1" "$base/push/$kb1")" = 200 ] || fail "builder PUT object: $(cat "$work/out")"
+same "$base/$kb1" "$work/b1" || fail "builder's object content"
+[ "$(pcode "${bauth[@]}" --data-binary "{\"prefix\":\"obj/${kb1:4:2}/\"}" "$base/push/list")" = 200 ] || fail "builder list: $(cat "$work/out")"
+[ "$(pcode "${bauth[@]}" --data-binary "{\"refs\":{\"ref/x86_64/test\":\"$hb1\"}}" "$base/push/refs")" = 403 ] || fail "a builder's ref push should be 403"
+grep -q "builder box1" "$work/out" || fail "the 403 should name the builder: $(cat "$work/out")"
+[ "$(code "$base/ref/x86_64/test")" = 200 ] && [ "$(cat "$work/out")" = "$h1" ] || fail "a builder moved a ref: $(cat "$work/out")"
+[ "$(pcode -H "authorization: Bearer not-a-builder" -X PUT --data-binary @"$work/b1" "$base/push/$kb1")" = 401 ] || fail "an unlisted token should be 401"
 echo "PASS"

@@ -3,15 +3,57 @@
 # its sha256 (the PUSH_TOKEN_SHA256 secret). The token goes to ~/.config/forge/push-token
 # (mode 0600), where forge push finds it (or put it in FORGE_PUSH_TOKEN). Running this
 # again replaces the token: the old one stops working at once.
+#
+#   new-push-token --builder NAME   a builder token, which writes objects but no refs
+#                                   (PLAN "Federated builders"): saved in
+#                                   ~/.config/forge/builders/NAME, for the builder's
+#                                   FORGE_PUSH_TOKEN; a new one for NAME replaces its last
+#   new-push-token --revoke NAME    the builder token NAME stops working
+#
+# The Worker keeps builder tokens' sha256s in BUILDER_TOKENS_SHA256, a line
+# "<sha256> <name>" each. A secret can't be read back, so the list is kept here too,
+# in ~/.config/forge/builder-tokens, and the secret is written whole from it.
 set -eu
 cd "$(dirname "$0")"
 [ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import ./proxy.mjs ${NODE_OPTIONS:-}"
 dir=${XDG_CONFIG_HOME:-$HOME/.config}/forge
 mkdir -p "$dir"
 umask 077
-token=$(openssl rand -hex 32)
-npx cf workers secrets update PUSH_TOKEN_SHA256 --worker darnix-store --type secret_text \
-    --text "$(printf %s "$token" | sha256sum | cut -d' ' -f1)" >/dev/null
-printf '%s\n' "$token" > "$dir/push-token.tmp"
-mv "$dir/push-token.tmp" "$dir/push-token"
-echo "push token saved in $dir/push-token"
+secret() { # secret NAME VALUE
+    npx cf workers secrets update "$1" --worker darnix-store --type secret_text --text "$2" >/dev/null
+}
+
+case "${1:-}" in
+"")
+    token=$(openssl rand -hex 32)
+    secret PUSH_TOKEN_SHA256 "$(printf %s "$token" | sha256sum | cut -d' ' -f1)"
+    printf '%s\n' "$token" > "$dir/push-token.tmp"
+    mv "$dir/push-token.tmp" "$dir/push-token"
+    echo "push token saved in $dir/push-token"
+    ;;
+--builder | --revoke)
+    name=${2:?usage: new-push-token [--builder NAME | --revoke NAME]}
+    case "$name" in *[!A-Za-z0-9._-]*) echo "new-push-token: a builder's name is letters, digits, . _ -" >&2; exit 2 ;; esac
+    list=$dir/builder-tokens
+    touch "$list"
+    awk -v n="$name" '$2 != n' "$list" > "$list.tmp"
+    if [ "$1" = --builder ]; then
+        token=$(openssl rand -hex 32)
+        printf '%s %s\n' "$(printf %s "$token" | sha256sum | cut -d' ' -f1)" "$name" >> "$list.tmp"
+    fi
+    v=$(cat "$list.tmp"); secret BUILDER_TOKENS_SHA256 "${v:-none}" # a line without a sha256 is no token
+    mv "$list.tmp" "$list"
+    if [ "$1" = --builder ]; then
+        mkdir -p "$dir/builders"
+        printf '%s\n' "$token" > "$dir/builders/$name"
+        echo "builder token $name saved in $dir/builders/$name (give it to the builder as FORGE_PUSH_TOKEN)"
+    else
+        rm -f "$dir/builders/$name"
+        echo "builder token $name revoked"
+    fi
+    ;;
+*)
+    echo "usage: new-push-token [--builder NAME | --revoke NAME]" >&2
+    exit 2
+    ;;
+esac

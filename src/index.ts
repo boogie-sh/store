@@ -13,7 +13,8 @@
 // "current" moves, so for a minute.
 //
 // forge push writes through /push/ (see push.ts), with a bearer token whose sha256 is the
-// PUSH_TOKEN_SHA256 secret; without that secret nothing writes.
+// PUSH_TOKEN_SHA256 secret, or a builder's in BUILDER_TOKENS_SHA256 (objects only);
+// without either secret nothing writes.
 
 import { HASH, IMMUTABLE, OBJ, REF, SHORT, objKey } from "./names";
 import { push } from "./push";
@@ -22,6 +23,8 @@ export interface Env {
   STORE: R2Bucket;
   // Lowercase hex sha256 of the push token. Unset: read-only.
   PUSH_TOKEN_SHA256?: string;
+  // Builder tokens, which write objects but no refs: a line "<sha256> <name>" each.
+  BUILDER_TOKENS_SHA256?: string;
 }
 
 const ARCHES = ["x86_64", "aarch64"];
