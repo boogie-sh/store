@@ -1,22 +1,22 @@
 #!/bin/sh
 # new-push-token: make a fresh push token for the served store and give the Worker only
-# its sha256 (the PUSH_TOKEN_SHA256 secret). The token goes to ~/.config/forge/push-token
+# its sha256 (the PUSH_TOKEN_SHA256 secret). The token goes to ~/.local/state/boogie/push-token
 # (mode 0600), where forge push finds it (or put it in FORGE_PUSH_TOKEN). Running this
 # again replaces the token: the old one stops working at once.
 #
 #   new-push-token --builder NAME   a builder token, which writes objects but no refs
 #                                   (PLAN "Federated builders"): saved in
-#                                   ~/.config/forge/builders/NAME, for the builder's
+#                                   ~/.local/state/boogie/builders/NAME, for the builder's
 #                                   FORGE_PUSH_TOKEN; a new one for NAME replaces its last
 #   new-push-token --revoke NAME    the builder token NAME stops working
 #
 # The Worker keeps builder tokens' sha256s in BUILDER_TOKENS_SHA256, a line
 # "<sha256> <name>" each. A secret can't be read back, so the list is kept here too,
-# in ~/.config/forge/builder-tokens, and the secret is written whole from it.
+# in ~/.local/state/boogie/builder-tokens, and the secret is written whole from it.
 set -eu
 cd "$(dirname "$0")"
 [ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import ./proxy.mjs ${NODE_OPTIONS:-}"
-dir=${XDG_CONFIG_HOME:-$HOME/.config}/forge
+dir=${XDG_STATE_HOME:-$HOME/.local/state}/boogie
 mkdir -p "$dir"
 umask 077
 secret() { # secret NAME VALUE
