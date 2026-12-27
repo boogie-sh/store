@@ -48,7 +48,7 @@ setref x86_64/index "$idx2"
 setref x86_64/tags "$ts2"
 
 (cd "$store" && find obj ref -type f) | while read -r k; do
-    npx cf r2 objects put "$k" --bucket-name darnix-store --file "$store/$k" --local >>"$work/seed.log" 2>&1 ||
+    npx cf r2 objects put "$k" --bucket-name boogie-build --file "$store/$k" --local >>"$work/seed.log" 2>&1 ||
         { cat "$work/seed.log"; fail "could not seed $k"; }
 done
 npx cf dev -- --port $port >"$work/dev.log" 2>&1 &

@@ -1,4 +1,4 @@
-# darnix-store
+# boogie-build
 
 The served store: a Cloudflare Worker in front of the R2 bucket that `forge push` fills
 (see the main README, "Repositories"). It reads for everyone, and writes under `/push/`
@@ -21,7 +21,7 @@ Objects and refs are `application/octet-stream`; named files have their own type
 
 ## Push
 
-`forge push https://darnix-store...` (forge.yaml's `publish.to`) writes through
+`forge push https://boogie.build` (forge.yaml's `publish.to`) writes through
 `src/push.ts`. Every request needs `Authorization: Bearer <push token>`; the Worker holds
 only the token's sha256 (secret `PUSH_TOKEN_SHA256`; without it, `/push/` answers 401).
 
@@ -53,18 +53,18 @@ npx cf auth login                       # device code: approve it in a browser a
 npx cf deploy                           # task edge:deploy; creates the R2 bucket the first time
 ```
 
-Deployed (2026-12-24) on the Obot AI account at `https://darnix-store.acorn-io.workers.dev`.
-For a domain of its own, route it to the Worker in `cloudflare.config.ts`, so
-Cloudflare's cache sits in front. Behind an HTTP proxy (a discobox), cf's bundled HTTP
+Not deployed yet: it is to be at `https://boogie.build` (`cloudflare.config.ts`), in the
+Cloudflare account that has the domain. The one before it, `darnix-store`, was deleted on
+2026-12-27 (its R2 bucket, on the Obot AI account, was not). Behind an HTTP proxy (a discobox), cf's bundled HTTP
 client ignores `HTTPS_PROXY`: run it with `NODE_OPTIONS="--import ./proxy.mjs"` (the
 task does).
 
-`forge push r2:darnix-store` still works, with rclone (a remote `r2`); it is slow for a
+`forge push r2:boogie-build` still works, with rclone (a remote `r2`); it is slow for a
 store of many small objects (one request each), so `publish.to` is the Worker.
 
 The remote's S3 key is an API token that can only read and write this bucket
 (permission groups "Workers R2 Storage Bucket Item Read" and "... Write", on resource
-`com.cloudflare.edge.r2.bucket.<account>_default_darnix-store`), made with
+`com.cloudflare.edge.r2.bucket.<account>_default_boogie-build`), made with
 `cf user tokens create`. R2's access key ID is the token's ID and its secret the
 SHA-256 of the token's value, in `~/.config/rclone/rclone.conf` (never the repository):
 

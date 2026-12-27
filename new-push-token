@@ -20,7 +20,7 @@ dir=${XDG_STATE_HOME:-$HOME/.local/state}/boogie
 mkdir -p "$dir"
 umask 077
 secret() { # secret NAME VALUE
-    npx cf workers secrets update "$1" --worker darnix-store --type secret_text --text "$2" >/dev/null
+    npx cf workers secrets update "$1" --worker boogie-build --type secret_text --text "$2" >/dev/null
 }
 
 case "${1:-}" in

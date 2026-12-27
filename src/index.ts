@@ -1,4 +1,4 @@
-// darnix-store: the served store, read-only, from an R2 bucket that `forge push` fills
+// boogie-build: the served store, read-only, from an R2 bucket that `forge push` fills
 // (see README "Repositories" and PLAN "The published store").
 //
 //   /obj/<xx>/<sha256>-<mode>, /ref/...      the store's own files, as they are on disk
@@ -310,8 +310,8 @@ function listing(path: string, names: string[], cc: string, sizes?: Map<string, 
     .join("\n");
   const up = path === "/" ? "" : '<li><a href="../">../</a></li>\n';
   const body = `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>darnix ${esc(path)}</title></head>
-<body><h1>darnix ${esc(path)}</h1>
+<html><head><meta charset="utf-8"><title>boogie ${esc(path)}</title></head>
+<body><h1>boogie ${esc(path)}</h1>
 <ul>
 ${up}${items}
 </ul></body></html>
