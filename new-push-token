@@ -1,13 +1,13 @@
 #!/bin/sh
 # new-push-token: make a fresh push token for the served store and give the Worker only
 # its sha256 (the PUSH_TOKEN_SHA256 secret). The token goes to ~/.local/state/boogie/push-token
-# (mode 0600), where forge push finds it (or put it in FORGE_PUSH_TOKEN). Running this
+# (mode 0600), where forge push finds it (or put it in BOOGIE_FORGE_PUSH_TOKEN). Running this
 # again replaces the token: the old one stops working at once.
 #
 #   new-push-token --builder NAME   a builder token, which writes objects but no refs
 #                                   (PLAN "Federated builders"): saved in
 #                                   ~/.local/state/boogie/builders/NAME, for the builder's
-#                                   FORGE_PUSH_TOKEN; a new one for NAME replaces its last
+#                                   BOOGIE_FORGE_PUSH_TOKEN; a new one for NAME replaces its last
 #   new-push-token --revoke NAME    the builder token NAME stops working
 #
 # The Worker keeps builder tokens' sha256s in BUILDER_TOKENS_SHA256, a line
@@ -46,7 +46,7 @@ case "${1:-}" in
     if [ "$1" = --builder ]; then
         mkdir -p "$dir/builders"
         printf '%s\n' "$token" > "$dir/builders/$name"
-        echo "builder token $name saved in $dir/builders/$name (give it to the builder as FORGE_PUSH_TOKEN)"
+        echo "builder token $name saved in $dir/builders/$name (give it to the builder as BOOGIE_FORGE_PUSH_TOKEN)"
     else
         rm -f "$dir/builders/$name"
         echo "builder token $name revoked"

@@ -40,7 +40,7 @@ from staging. Objects get `Cache-Control: public, max-age=31536000, immutable`, 
 
 `./new-push-token` makes a token, sets the secret to its sha256 and writes the token to
 `~/.local/state/boogie/push-token` (mode 0600), where forge finds it (or set
-`FORGE_PUSH_TOKEN`). Running it again replaces the token.
+`BOOGIE_FORGE_PUSH_TOKEN`). Running it again replaces the token.
 
 ## Deploy
 
