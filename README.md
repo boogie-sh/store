@@ -65,12 +65,12 @@ from staging. Objects get `Cache-Control: public, max-age=31536000, immutable`, 
 ```sh
 npm ci
 npx cf auth login     # device code: approve it in a browser anywhere
-npm run deploy        # cf deploy; creates the R2 bucket the first time
+npm run deploy        # cf deploy (the R2 bucket must exist: below)
 ./new-push-token      # then the push token (below)
 ```
 
-Not deployed yet: it is to be at `https://boogie.build` (`cloudflare.config.ts`), in the
-Cloudflare account that has the domain. The one before it, `darnix-store`, was deleted on
+Deployed 2026-12-28 at `https://boogie.build` (`cloudflare.config.ts`), in the Cloudflare
+account that has the domain, with the bucket `boogie-build` (made first, with `cf r2 buckets create --name boogie-build`: deploy does not create it, and R2 must be enabled in the dashboard once). The one before it, `darnix-store`, was deleted on
 2026-12-27 (its R2 bucket, on the Obot AI account, was not). Behind an HTTP proxy (a
 discobox), cf's bundled HTTP client ignores `HTTPS_PROXY`; `proxy.mjs` hands it Node's
 proxy-aware one, and the npm scripts, `new-push-token` and the test load it
