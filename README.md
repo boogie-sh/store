@@ -1,8 +1,26 @@
-# boogie-build
+# store
 
-The served store: a Cloudflare Worker in front of the R2 bucket that `forge push` fills
-(see the main README, "Repositories"). It reads for everyone, and writes under `/push/`
-for whoever has the push token.
+boogie's served store, at `https://boogie.build`: the Cloudflare Worker `boogie-build` in
+front of the R2 bucket that `boogie forge push` fills (see boogie's README,
+"Repositories", in [boogie-sh/boogie](https://github.com/boogie-sh/boogie)). It reads
+for everyone, and writes under `/push/` for whoever has the push token.
+
+## Develop
+
+Node and npm, nothing else: everything runs through Cloudflare's `cf` CLI (never
+`wrangler`), with Vite and `@cloudflare/vite-plugin` as the dev server `cf dev`,
+`cf build` and `cf deploy` drive (`vite.config.ts`).
+
+```sh
+npm ci
+npm run typecheck   # tsc
+npm test            # the end-to-end test (below)
+npm run dev         # cf dev: the Worker on local workerd, with a simulated R2 bucket
+```
+
+The push secrets reach `cf dev` from `.dev.vars` (never committed): they are declared
+as bindings in development mode only (`cloudflare.config.ts`), since a deployed
+Worker would otherwise require them before its first deploy.
 
 | Request | Result |
 |---|---|
@@ -44,22 +62,22 @@ from staging. Objects get `Cache-Control: public, max-age=31536000, immutable`, 
 
 ## Deploy
 
-With Cloudflare's `cf` CLI (a dev dependency; `wrangler` stays only because `cf dev` runs
-its local server):
-
 ```sh
-npm install
-npx cf auth login                       # device code: approve it in a browser anywhere
-npx cf deploy                           # task edge:deploy; creates the R2 bucket the first time
+npm ci
+npx cf auth login     # device code: approve it in a browser anywhere
+npm run deploy        # cf deploy; creates the R2 bucket the first time
+./new-push-token      # then the push token (below)
 ```
 
 Not deployed yet: it is to be at `https://boogie.build` (`cloudflare.config.ts`), in the
 Cloudflare account that has the domain. The one before it, `darnix-store`, was deleted on
-2026-12-27 (its R2 bucket, on the Obot AI account, was not). Behind an HTTP proxy (a discobox), cf's bundled HTTP
-client ignores `HTTPS_PROXY`: run it with `NODE_OPTIONS="--import ./proxy.mjs"` (the
-task does).
+2026-12-27 (its R2 bucket, on the Obot AI account, was not). Behind an HTTP proxy (a
+discobox), cf's bundled HTTP client ignores `HTTPS_PROXY`; `proxy.mjs` hands it Node's
+proxy-aware one, and the npm scripts, `new-push-token` and the test load it
+(`--import ./proxy.mjs`, which does nothing without `HTTPS_PROXY`). For `npx cf ...` by
+hand, set `NODE_OPTIONS="--import ./proxy.mjs"`.
 
-`forge push r2:boogie-build` still works, with rclone (a remote `r2`); it is slow for a
+`boogie forge push r2:boogie-build` still works, with rclone (a remote `r2`); it is slow for a
 store of many small objects (one request each), so `publish.to` is the Worker.
 
 The remote's S3 key is an API token that can only read and write this bucket
@@ -86,6 +104,6 @@ otherwise.
 
 ## Test
 
-`npm test` (`task edge:test`) runs `cf dev` (local workerd, simulated R2) on a small
+`npm test` runs `cf dev` (local workerd, simulated R2) on a small
 store laid out as forge lays one out, and checks every route above, the push ones with a
 test token (`.dev.vars`).

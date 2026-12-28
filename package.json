@@ -1,18 +1,24 @@
 {
-  "name": "boogie-build",
+  "name": "store",
+  "description": "boogie's served store: the Cloudflare Worker at boogie.build",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
-    "dev": "cf dev",
-    "deploy": "cf deploy",
+    "dev": "NODE_OPTIONS=\"--import ./proxy.mjs $NODE_OPTIONS\" cf dev",
+    "build": "NODE_OPTIONS=\"--import ./proxy.mjs $NODE_OPTIONS\" cf build",
+    "deploy": "NODE_OPTIONS=\"--import ./proxy.mjs $NODE_OPTIONS\" cf deploy",
     "test": "bash test/e2e.sh",
-    "typecheck": "tsc --noEmit",
-    "types": "cf workers types"
+    "typecheck": "tsc --noEmit -p .",
+    "types": "NODE_OPTIONS=\"--import ./proxy.mjs $NODE_OPTIONS\" cf workers types"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
     "@cloudflare/workers-types": "^5.20261214.1",
     "cf": "^1.4.0",
     "typescript": "^7.0.2",
-    "wrangler": "^4.173.1"
+    "vite": "^8.4.6"
   }
 }

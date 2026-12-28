@@ -3,24 +3,24 @@
 # here the way forge lays one out: two indexes, a tag chain with a deleted tag, build
 # records and a log.
 set -euo pipefail
-edge=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/.." && pwd)
 port=18872
 work=$(mktemp -d)
 # A copy of the project, so its local state (.cloudflare/state) is the test's own.
 mkdir "$work/proj"
-cp -a "$edge/cloudflare.config.ts" "$edge/package.json" "$edge/tsconfig.json" "$edge/src" "$work/proj/"
+cp -a "$root/cloudflare.config.ts" "$root/vite.config.ts" "$root/package.json" "$root/tsconfig.json" "$root/src" "$work/proj/"
 token=test-push-token
 btoken=test-builder-token
 {
     printf 'PUSH_TOKEN_SHA256=%s\n' "$(printf %s "$token" | sha256sum | cut -d' ' -f1)"
     printf 'BUILDER_TOKENS_SHA256="none\\n%s box1"\n' "$(printf %s "$btoken" | sha256sum | cut -d' ' -f1)"
 } > "$work/proj/.dev.vars"
-ln -s "$edge/node_modules" "$work/proj/node_modules"
+ln -s "$root/node_modules" "$work/proj/node_modules"
 cd "$work/proj"
-[ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import $edge/proxy.mjs ${NODE_OPTIONS:-}"
-trap 'pkill -P $$ 2>/dev/null; pkill -f -- "--port $port" 2>/dev/null; pkill -f "entry=localhost:$port" 2>/dev/null; rm -rf "$work"' EXIT
+[ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import $root/proxy.mjs ${NODE_OPTIONS:-}"
+trap 'pkill -P $$ 2>/dev/null || :; pkill -f -- "--port $port" 2>/dev/null || :; rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
-if curl -s -o /dev/null "http://127.0.0.1:$port/"; then fail "port $port is in use (a stale wrangler dev?)"; fi
+if curl -s -o /dev/null "http://127.0.0.1:$port/"; then fail "port $port is in use (a stale cf dev?)"; fi
 
 store=$work/store
 # put FILE: store it as a data object; prints its hash.
@@ -47,13 +47,25 @@ ts2=$(json "{\"previous\":\"$ts1\",\"tags\":{\"2026-12-02.1796169600\":\"$idx2\"
 setref x86_64/index "$idx2"
 setref x86_64/tags "$ts2"
 
-(cd "$store" && find obj ref -type f) | while read -r k; do
-    npx cf r2 objects put "$k" --bucket-name boogie-build --file "$store/$k" --local >>"$work/seed.log" 2>&1 ||
-        { cat "$work/seed.log"; fail "could not seed $k"; }
-done
-npx cf dev -- --port $port >"$work/dev.log" 2>&1 &
-for _ in $(seq 60); do curl -sf "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.5; done
+# Seeding: one object with cf's own put, stored without Cache-Control as an upload
+# without it would be (the Worker then gives its own), and the rest through the push
+# API, since each `cf r2 objects put --local` starts a simulator of its own (tens of
+# seconds).
+k=obj/${pkg1:0:2}/$pkg1-0644
+npx cf r2 objects put "$k" --bucket-name boogie-build --file "$store/$k" --local >"$work/seed.log" 2>&1 ||
+    { cat "$work/seed.log"; fail "could not seed $k"; }
+npx cf dev -- --host 127.0.0.1 --port $port --strictPort >"$work/dev.log" 2>&1 &
+for _ in $(seq 240); do curl -sf "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.5; done
 curl -sf "http://127.0.0.1:$port/" >/dev/null || { cat "$work/dev.log"; fail "worker did not start"; }
+seed() { # seed PATH CURL-ARGS...: a push the rest of the test needs
+    local p=$1; shift
+    curl -s -o "$work/seed.out" -w '%{http_code}' -H "authorization: Bearer $token" "$@" "http://127.0.0.1:$port/push/$p" |
+        grep -qx 200 || fail "seeding through /push/$p: $(cat "$work/seed.out")"
+}
+tar --format=ustar -cf "$work/seed.tar" -C "$store" --exclude "$k" obj
+seed objects --data-binary @"$work/seed.tar"
+refs=$(cd "$store" && find ref -type f | while read -r r; do printf '"%s":"%s",' "$r" "$(cat "$r")"; done)
+seed refs --data-binary "{\"refs\":{${refs%,}}}"
 
 base="http://127.0.0.1:$port"
 code() { curl -s -o "$work/out" -D "$work/hdr" -w '%{http_code}' "$@"; }
