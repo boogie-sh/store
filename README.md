@@ -117,7 +117,7 @@ days after they are written; forge sends what is still used again before that.
 npx cf r2 buckets create --name boogie-cache    # once, and its expiry (2592000s: 30 days):
 npx cf r2 buckets lifecycle replace boogie-cache --rules '[{"id": "expire", "enabled": true,
   "conditions": {"prefix": ""}, "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 2592000}}}]'
-npm run deploy -- --mode cache
+npm run deploy -- --mode cache    # deployed 2026-12-31
 ./new-push-token --cache ci main                # then the tokens
 ./new-push-token --cache pulls 'pr-*'
 ```
