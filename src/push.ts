@@ -3,7 +3,9 @@
 // only sha256s. The push token (PUSH_TOKEN_SHA256) writes objects and refs. A builder
 // token (one line of BUILDER_TOKENS_SHA256 each: "<sha256> <name>") writes objects only:
 // federated builders (PLAN "Federated builders") send what they built, and only the
-// coordinator, with the push token, makes it reachable. Objects are checked against their names by
+// coordinator, with the push token, makes it reachable. A cache token (one line of
+// CACHE_TOKENS_SHA256 each: "<sha256> <name> <scope>") writes objects, and the refs under
+// ref/cache/<scope>/ (README "The compiler cache"). Objects are checked against their names by
 // R2 itself (put's sha256 option), so nothing lands under a name it doesn't hash to. A
 // ref is written only if the object it names is already here, so a reader never meets a
 // ref to a missing object.
@@ -38,8 +40,8 @@ export async function push(req: Request, env: Env): Promise<Response> {
     if (req.method === "PUT" && path.startsWith("/push/obj/")) return await putOne(req, env, path.slice("/push/".length));
     if (path.startsWith("/push/mpu/")) return await multipart(req, env, url);
     if (req.method === "POST" && path === "/push/refs") {
-      if (who !== PUSHER) return json(403, { error: `${who}: a builder token writes objects only` });
-      return await refs(req, env);
+      if (!who.refs) return json(403, { error: `${who.name}: a builder token writes objects only` });
+      return await refs(req, env, who);
     }
   } catch (e) {
     if (e instanceof BadRequest) return json(400, { error: e.message });
@@ -50,26 +52,41 @@ export async function push(req: Request, env: Env): Promise<Response> {
 
 class BadRequest extends Error {}
 
-// PUSHER is who holds the push token; a builder is the name its line gives.
-const PUSHER = "push token";
+// Who holds a token, and the refs it may write (none without refs).
+interface Who {
+  name: string;
+  refs?: (ref: string) => boolean;
+}
 
-// authorized is who the request's token is (PUSHER or a builder's name), or null.
-// Neither secret set: read-only.
-async function authorized(req: Request, env: Env): Promise<string | null> {
+const SCOPE = /^[A-Za-z0-9][A-Za-z0-9_-]*\*?$/;
+
+// inScope says whether ref is one of the cache's in scope.
+function inScope(ref: string, scope: string): boolean {
+  const m = /^ref\/cache\/([^/]+)\/./.exec(ref);
+  if (!m) return false;
+  return scope.endsWith("*") ? m[1].startsWith(scope.slice(0, -1)) : m[1] === scope;
+}
+
+// authorized is who the request's token is, or null. No secret set: read-only.
+async function authorized(req: Request, env: Env): Promise<Who | null> {
   const m = /^Bearer (\S+)$/.exec(req.headers.get("authorization") ?? "");
   if (!m) return null;
   const got = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(m[1])));
-  const tokens: [string, string][] = [[(env.PUSH_TOKEN_SHA256 ?? "").trim(), PUSHER]];
+  const tokens: [string, Who][] = [[(env.PUSH_TOKEN_SHA256 ?? "").trim(), { name: "push token", refs: () => true }]];
   for (const line of (env.BUILDER_TOKENS_SHA256 ?? "").split("\n")) {
     const [hash, name] = line.trim().split(/\s+/);
-    if (hash) tokens.push([hash, `builder ${name || "?"}`]);
+    if (hash) tokens.push([hash, { name: `builder ${name || "?"}` }]);
   }
-  let who: string | null = null;
-  for (const [hash, name] of tokens) {
+  for (const line of (env.CACHE_TOKENS_SHA256 ?? "").split("\n")) {
+    const [hash, name, scope] = line.trim().split(/\s+/);
+    if (hash && scope && SCOPE.test(scope)) tokens.push([hash, { name: `cache ${name}`, refs: (r) => inScope(r, scope) }]);
+  }
+  let who: Who | null = null;
+  for (const [hash, holder] of tokens) {
     const want = hash.toLowerCase();
     if (!HASH.test(want)) continue;
     const exp = new Uint8Array(want.match(/../g)!.map((b) => parseInt(b, 16)));
-    if (crypto.subtle.timingSafeEqual(got, exp) && who === null) who = name; // both 32 bytes; compare all
+    if (crypto.subtle.timingSafeEqual(got, exp) && who === null) who = holder; // both 32 bytes; compare all
   }
   return who;
 }
@@ -242,7 +259,7 @@ async function multipart(req: Request, env: Env, url: URL): Promise<Response> {
 
 // ---- refs ----
 
-async function refs(req: Request, env: Env): Promise<Response> {
+async function refs(req: Request, env: Env, who: Who): Promise<Response> {
   const body = (await req.json()) as { refs?: Record<string, string> };
   const entries = Object.entries(body.refs ?? {});
   if (entries.length === 0 || entries.length > MAX_REFS) throw new BadRequest(`1 to ${MAX_REFS} refs`);
@@ -250,6 +267,8 @@ async function refs(req: Request, env: Env): Promise<Response> {
     if (!REF.test(name)) throw new BadRequest(`${name}: not a ref`);
     if (!HASH.test(hash)) throw new BadRequest(`${name}: ${hash} is not a sha256`);
   }
+  const not = entries.find(([name]) => !who.refs?.(name));
+  if (not) return json(403, { error: `${who.name}: may not write ${not[0]}` });
   const missing: string[] = [];
   await pool(entries, async ([name, hash]) => {
     if (!(await env.STORE.head(objKey(hash)))) missing.push(`${name} -> ${hash}`);

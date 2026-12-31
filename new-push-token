@@ -9,18 +9,25 @@
 #                                   ~/.local/state/boogie/builders/NAME, for the builder's
 #                                   BOOGIE_FORGE_PUSH_TOKEN; a new one for NAME replaces its last
 #   new-push-token --revoke NAME    the builder token NAME stops working
+#   new-push-token --cache NAME SCOPE   a token for the compiler cache (the Worker
+#                                   boogie-cache), which writes objects and the refs of
+#                                   SCOPE (main; pr-* is every scope that starts pr-):
+#                                   saved in ~/.local/state/boogie/cache-tokens.d/NAME, for
+#                                   CI's BOOGIE_FORGE_CACHE_TOKEN; replaces NAME's last
+#   new-push-token --cache-revoke NAME  the cache token NAME stops working
 #
 # The Worker keeps builder tokens' sha256s in BUILDER_TOKENS_SHA256, a line
 # "<sha256> <name>" each. A secret can't be read back, so the list is kept here too,
 # in ~/.local/state/boogie/builder-tokens, and the secret is written whole from it.
+# Cache tokens are the same: CACHE_TOKENS_SHA256, "<sha256> <name> <scope>", cache-tokens.
 set -eu
 cd "$(dirname "$0")"
 [ -z "${HTTPS_PROXY:-}" ] || export NODE_OPTIONS="--import ./proxy.mjs ${NODE_OPTIONS:-}"
 dir=${XDG_STATE_HOME:-$HOME/.local/state}/boogie
 mkdir -p "$dir"
 umask 077
-secret() { # secret NAME VALUE
-    npx cf workers secrets update "$1" --worker boogie-build --type secret_text --text "$2" >/dev/null
+secret() { # secret NAME VALUE [WORKER]
+    npx cf workers secrets update "$1" --worker "${3:-boogie-build}" --type secret_text --text "$2" >/dev/null
 }
 
 case "${1:-}" in
@@ -52,8 +59,31 @@ case "${1:-}" in
         echo "builder token $name revoked"
     fi
     ;;
+--cache | --cache-revoke)
+    name=${2:?usage: new-push-token [--cache NAME SCOPE | --cache-revoke NAME]}
+    case "$name" in *[!A-Za-z0-9._-]*) echo "new-push-token: a token's name is letters, digits, . _ -" >&2; exit 2 ;; esac
+    list=$dir/cache-tokens
+    touch "$list"
+    awk -v n="$name" '$2 != n' "$list" > "$list.tmp"
+    if [ "$1" = --cache ]; then
+        scope=${3:?usage: new-push-token --cache NAME SCOPE}
+        case "${scope%\*}" in "" | *[!A-Za-z0-9_-]*) echo "new-push-token: a scope is letters, digits, - and _, and may end in *" >&2; exit 2 ;; esac
+        token=$(openssl rand -hex 32)
+        printf '%s %s %s\n' "$(printf %s "$token" | sha256sum | cut -d' ' -f1)" "$name" "$scope" >> "$list.tmp"
+    fi
+    v=$(cat "$list.tmp"); secret CACHE_TOKENS_SHA256 "${v:-none}" boogie-cache
+    mv "$list.tmp" "$list"
+    if [ "$1" = --cache ]; then
+        mkdir -p "$dir/cache-tokens.d"
+        printf '%s\n' "$token" > "$dir/cache-tokens.d/$name"
+        echo "cache token $name ($scope) saved in $dir/cache-tokens.d/$name (give it to CI as BOOGIE_FORGE_CACHE_TOKEN)"
+    else
+        rm -f "$dir/cache-tokens.d/$name"
+        echo "cache token $name revoked"
+    fi
+    ;;
 *)
-    echo "usage: new-push-token [--builder NAME | --revoke NAME]" >&2
+    echo "usage: new-push-token [--builder NAME | --revoke NAME | --cache NAME SCOPE | --cache-revoke NAME]" >&2
     exit 2
     ;;
 esac

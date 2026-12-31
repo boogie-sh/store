@@ -102,6 +102,26 @@ sign_accept_encoding = false
 a proxy that rewrites `Accept-Encoding` (a discobox's) breaks the request's signature
 otherwise.
 
+## The compiler cache
+
+`cloudflare.config.ts` with `--mode cache` is a second Worker, `boogie-cache`, for forge's
+compiler cache (boogie's README, "Compiler cache"): the same code at
+`https://cache.boogie.build`, with the bucket `boogie-cache` and tokens of its own, so that
+nothing there can reach the store. Reading needs no token. A cache token writes objects,
+and refs under `ref/cache/<scope>/` for its own scope alone: `main` for the builds of main,
+`pr-*` for pull requests' (each has a scope, `pr-<number>`), which therefore can't change
+what main's builds read. Everything there can be made again, so the bucket expires files 30
+days after they are written; forge sends what is still used again before that.
+
+```sh
+npx cf r2 buckets create --name boogie-cache    # once, and its expiry (2592000s: 30 days):
+npx cf r2 buckets lifecycle replace boogie-cache --rules '[{"id": "expire", "enabled": true,
+  "conditions": {"prefix": ""}, "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 2592000}}}]'
+npm run deploy -- --mode cache
+./new-push-token --cache ci main                # then the tokens
+./new-push-token --cache pulls 'pr-*'
+```
+
 ## Test
 
 `npm test` runs `cf dev` (local workerd, simulated R2) on a small

@@ -25,6 +25,9 @@ export interface Env {
   PUSH_TOKEN_SHA256?: string;
   // Builder tokens, which write objects but no refs: a line "<sha256> <name>" each.
   BUILDER_TOKENS_SHA256?: string;
+  // The compiler cache's tokens, which write objects and the refs of their scope: a line
+  // "<sha256> <name> <scope>" each; a scope ending in * is every scope that starts so.
+  CACHE_TOKENS_SHA256?: string;
 }
 
 const ARCHES = ["x86_64", "aarch64"];

@@ -11,9 +11,12 @@ mkdir "$work/proj"
 cp -a "$root/cloudflare.config.ts" "$root/vite.config.ts" "$root/package.json" "$root/tsconfig.json" "$root/src" "$work/proj/"
 token=test-push-token
 btoken=test-builder-token
+ctoken=test-cache-token ptoken=test-pr-token
 {
     printf 'PUSH_TOKEN_SHA256=%s\n' "$(printf %s "$token" | sha256sum | cut -d' ' -f1)"
     printf 'BUILDER_TOKENS_SHA256="none\\n%s box1"\n' "$(printf %s "$btoken" | sha256sum | cut -d' ' -f1)"
+    printf 'CACHE_TOKENS_SHA256="%s ci main\\n%s pulls pr-*"\n' "$(printf %s "$ctoken" | sha256sum | cut -d' ' -f1)" \
+        "$(printf %s "$ptoken" | sha256sum | cut -d' ' -f1)"
 } > "$work/proj/.dev.vars"
 ln -s "$root/node_modules" "$work/proj/node_modules"
 cd "$work/proj"
@@ -228,4 +231,20 @@ same "$base/$kb1" "$work/b1" || fail "builder's object content"
 grep -q "builder box1" "$work/out" || fail "the 403 should name the builder: $(cat "$work/out")"
 [ "$(code "$base/ref/x86_64/test")" = 200 ] && [ "$(cat "$work/out")" = "$h1" ] || fail "a builder moved a ref: $(cat "$work/out")"
 [ "$(pcode -H "authorization: Bearer not-a-builder" -X PUT --data-binary @"$work/b1" "$base/push/$kb1")" = 401 ] || fail "an unlisted token should be 401"
+
+# A cache token writes objects, and refs in its scope alone.
+cref() { # cref TOKEN REF: the status of setting REF to p1's hash
+    pcode -H "authorization: Bearer $1" --data-binary "{\"refs\":{\"$2\":\"$h1\"}}" "$base/push/refs"
+}
+[ "$(pcode -H "authorization: Bearer $ctoken" -X PUT --data-binary @"$work/b1" "$base/push/$kb1")" = 200 ] || fail "cache PUT object: $(cat "$work/out")"
+[ "$(cref $ctoken "ref/cache/main/x86_64/abc/gcc~user-seed")" = 200 ] || fail "a cache ref in scope: $(cat "$work/out")"
+[ "$(code "$base/ref/cache/main/x86_64/abc/gcc~user-seed")" = 200 ] && [ "$(cat "$work/out")" = "$h1" ] || fail "cache ref: $(cat "$work/out")"
+[ "$(cref $ptoken ref/cache/pr-12/x86_64/abc/zlib)" = 200 ] || fail "a pull request's cache ref: $(cat "$work/out")"
+for r in ref/cache/main/x86_64/abc/zlib ref/cache/mainx/x86_64/abc/zlib ref/cache/pr ref/x86_64/index ref/key/aa/bb; do
+    [ "$(cref $ptoken $r)" = 403 ] || fail "a pull request's token wrote $r"
+done
+for r in ref/cache/pr-12/x86_64/abc/zlib ref/cache/mainx/x86_64/abc/zlib ref/cache/main ref/x86_64/index; do
+    [ "$(cref $ctoken $r)" = 403 ] || fail "main's cache token wrote $r"
+done
+grep -q "cache ci: may not write" "$work/out" || fail "the 403 should name the token: $(cat "$work/out")"
 echo "PASS"
