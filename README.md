@@ -46,6 +46,7 @@ only the token's sha256 (secret `PUSH_TOKEN_SHA256`; without it, `/push/` answer
 | Request | Does |
 |---|---|
 | `POST /push/list` `{prefix: "obj/<xx>/", cursor}` | one page of a shard's object names (forge lists once per machine) |
+| `POST /push/has` `{keys: ["obj/<xx>/<sha256>-<mode>", ...]}` | `{missing}`: which of up to 1000 objects the store lacks, in one request (a coordinator's check before it writes a key ref; any token) |
 | `POST /push/objects` (a tar) | stores each file, named `obj/<xx>/<sha256>-<mode>` (up to 16 MiB each) |
 | `PUT /push/obj/<xx>/<sha256>-<mode>` | stores one object (up to the 100 MB request limit) |
 | `POST /push/mpu/create?key=`, `PUT /push/mpu/part?key=&uploadId=&part=N`, `POST /push/mpu/complete?key=&uploadId=` | a bigger object in parts: they go to a staging key, and complete copies it to its name |

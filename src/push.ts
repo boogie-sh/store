@@ -11,6 +11,7 @@
 // ref to a missing object.
 //
 //   POST /push/list     {prefix, cursor?}       -> {keys, cursor?}   one page of obj/<xx>/
+//   POST /push/has      {keys: ["obj/..."]}      -> {missing}         which of them are not here
 //   POST /push/objects  a tar of objects         -> {stored}          names obj/<xx>/<sha256>-<mode>
 //   PUT  /push/obj/...  one object (<= 100 MB)   -> {stored}
 //   POST /push/mpu/create?key=obj/...            -> {uploadId}        bigger objects, in parts
@@ -26,6 +27,7 @@ const OCTET = "application/octet-stream";
 const MAX_TAR_ENTRY = 16 << 20; // the client sends bigger objects one by one
 const PUT_CONCURRENCY = 16;
 const MAX_REFS = 500;
+const MAX_HAS = 1000;
 
 export async function push(req: Request, env: Env): Promise<Response> {
   const who = await authorized(req, env);
@@ -36,6 +38,7 @@ export async function push(req: Request, env: Env): Promise<Response> {
   const path = url.pathname;
   try {
     if (req.method === "POST" && path === "/push/list") return await list(req, env);
+    if (req.method === "POST" && path === "/push/has") return await has(req, env);
     if (req.method === "POST" && path === "/push/objects") return await objects(req, env);
     if (req.method === "PUT" && path.startsWith("/push/obj/")) return await putOne(req, env, path.slice("/push/".length));
     if (path.startsWith("/push/mpu/")) return await multipart(req, env, url);
@@ -100,6 +103,24 @@ async function list(req: Request, env: Env): Promise<Response> {
   }
   const page = await env.STORE.list({ prefix: body.prefix, cursor: body.cursor || undefined, limit: 1000 });
   return json(200, { keys: page.objects.map((o) => o.key), cursor: page.truncated ? page.cursor : undefined });
+}
+
+// has answers which of up to MAX_HAS objects are not in the store: what a coordinator
+// checks before it writes a build's key ref (boogie's PLAN "Federated builders"), in
+// one request instead of one per object, and what a builder need not send again.
+async function has(req: Request, env: Env): Promise<Response> {
+  const body = (await req.json()) as { keys?: unknown };
+  const keys = body.keys;
+  if (!Array.isArray(keys) || keys.length === 0 || keys.length > MAX_HAS) throw new BadRequest(`keys: 1 to ${MAX_HAS} objects`);
+  for (const k of keys) {
+    if (typeof k !== "string" || !isObjKey(k)) throw new BadRequest(`${String(k)}: not obj/<xx>/<sha256>-<mode>`);
+  }
+  const missing: string[] = [];
+  await pool(keys as string[], async (k) => {
+    if (!(await env.STORE.head(k))) missing.push(k);
+  });
+  missing.sort();
+  return json(200, { missing });
 }
 
 // ---- objects ----

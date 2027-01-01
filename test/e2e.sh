@@ -221,12 +221,21 @@ h1=$(sha256sum "$work/p1" | cut -d' ' -f1)
 [ "$(code "$base/ref/x86_64/test")" = 200 ] && [ "$(cat "$work/out")" = "$h1" ] || fail "pushed ref: $(cat "$work/out")"
 [ "$(hdr cache-control)" = "public, max-age=60" ] || fail "pushed ref cache-control: $(hdr cache-control)"
 
+# has: which objects are missing, for any token; bad keys are 400, no token 401.
+nokey=obj/bb/$(printf 'b%.0s' $(seq 64))-0644
+[ "$(pcode "${auth[@]}" --data-binary "{\"keys\":[\"obj/${h1:0:2}/$h1-0644\",\"$nokey\"]}" "$base/push/has")" = 200 ] || fail "has: $(cat "$work/out")"
+grep -q "\"missing\":\[\"$nokey\"\]" "$work/out" || fail "has should miss only $nokey: $(cat "$work/out")"
+[ "$(pcode "${auth[@]}" --data-binary '{"keys":["ref/x86_64/index"]}' "$base/push/has")" = 400 ] || fail "has of a ref should be 400"
+[ "$(pcode "${auth[@]}" --data-binary '{"keys":[]}' "$base/push/has")" = 400 ] || fail "has of nothing should be 400"
+[ "$(pcode --data-binary "{\"keys\":[\"$nokey\"]}" "$base/push/has")" = 401 ] || fail "has without a token should be 401"
+
 # A builder token writes objects, never refs.
 bauth=(-H "authorization: Bearer $btoken")
 head -c 2000 /dev/urandom > "$work/b1"; kb1=$(mkobj "$work/b1"); hb1=$(sha256sum "$work/b1" | cut -d' ' -f1)
 [ "$(pcode "${bauth[@]}" -X PUT --data-binary @"$work/b1" "$base/push/$kb1")" = 200 ] || fail "builder PUT object: $(cat "$work/out")"
 same "$base/$kb1" "$work/b1" || fail "builder's object content"
 [ "$(pcode "${bauth[@]}" --data-binary "{\"prefix\":\"obj/${kb1:4:2}/\"}" "$base/push/list")" = 200 ] || fail "builder list: $(cat "$work/out")"
+[ "$(pcode "${bauth[@]}" --data-binary "{\"keys\":[\"$kb1\"]}" "$base/push/has")" = 200 ] && grep -q '"missing":\[\]' "$work/out" || fail "builder has: $(cat "$work/out")"
 [ "$(pcode "${bauth[@]}" --data-binary "{\"refs\":{\"ref/x86_64/test\":\"$hb1\"}}" "$base/push/refs")" = 403 ] || fail "a builder's ref push should be 403"
 grep -q "builder box1" "$work/out" || fail "the 403 should name the builder: $(cat "$work/out")"
 [ "$(code "$base/ref/x86_64/test")" = 200 ] && [ "$(cat "$work/out")" = "$h1" ] || fail "a builder moved a ref: $(cat "$work/out")"
