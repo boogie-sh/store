@@ -29,6 +29,7 @@ Worker would otherwise require them before its first deploy.
 | `GET /<arch>/<tag>/index.json` | the index the tag names (`application/json`), under that name; cached for good (tags never move) |
 | `GET /<arch>/<tag>/packages/<name>-<version>.pkg.tar.zst` | the package file; Range and HEAD as for objects |
 | `GET /<arch>/<tag>/logs/<name>-<version>.log` | its build log (`text/plain`), if the store has it |
+| `GET /<arch>/<tag>/sources/<name>-<version>.src.tar.zst` | its build's source archive, made from the entry's `source` assembly (`src/assembly.ts`): objects framed as zstd raw blocks, never stored whole; one Range, HEAD and If-None-Match, ETag its sha256 |
 | `GET /<arch>/current/...` | the same for the current index; cached for a minute |
 | `GET /<arch>/<layer>/<tag>/...` | the same for a layer's indexes (`user`) |
 | a directory, ending in `/` (`/`, `/<arch>/`, `/<arch>/<tag>/packages/`, `/obj/`, `/obj/<xx>/`, `/ref/...`) | an HTML listing (the store's own: what the bucket holds, with sizes) |

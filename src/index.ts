@@ -5,6 +5,7 @@
 //   /<arch>/[<layer>/]<tag>/index.json       the tag's index (served under that name)
 //   /<arch>/[<layer>/]<tag>/packages/<name>-<version>.pkg.tar.zst
 //   /<arch>/[<layer>/]<tag>/logs/<name>-<version>.log
+//   /<arch>/[<layer>/]<tag>/sources/<name>-<version>.src.tar.zst   its source: an assembly (assembly.ts)
 //   /<arch>/[<layer>/]current/...            the same for the current index
 //   directories (ending in /)                listings, for people
 //
@@ -18,6 +19,7 @@
 
 import { HASH, IMMUTABLE, OBJ, REF, SHORT, objKey } from "./names";
 import { push } from "./push";
+import { type Assembly, parse, stream } from "./assembly";
 
 export interface Env {
   STORE: R2Bucket;
@@ -41,6 +43,7 @@ interface Entry {
   version: string;
   key: string;
   sha256: string;
+  source?: string; // the assembly of its build's source archive
 }
 interface Index {
   packages: Record<string, Entry>;
@@ -78,6 +81,9 @@ export default {
       return req.method === "HEAD" ? new Response(null, hit) : hit;
     }
     const got = await view(env, path, url);
+    if (!(got instanceof Response) && got.assembly) {
+      return serveAssembly(req, env, got.hash, got.cc);
+    }
     if (!(got instanceof Response)) {
       // A named file: its bytes under its name, with its type (never a redirect to the
       // object, which a browser would save under the hash).
@@ -134,6 +140,48 @@ async function serveObject(req: Request, env: Env, key: string, cc?: string, typ
   return new Response(o.body, { headers: h });
 }
 
+// serveAssembly serves what the assembly h makes (see assembly.ts): one Range, HEAD and
+// If-None-Match; its ETag is the result's sha256. Not through the Cache API, which would
+// hold the whole file and answer ranges with it: the parts are objects, each cached by
+// R2 and the CDN as they are.
+async function serveAssembly(req: Request, env: Env, h: string, cc: string): Promise<Response> {
+  const a = await getJSON<Assembly>(env, objKey(h));
+  const parts = parse(a);
+  if (!a || !parts) return new Response("assembly unreadable\n", { status: 502, headers: { "cache-control": "no-store" } });
+  const etag = `"${a.sha256}"`;
+  const hd = new Headers({ "accept-ranges": "bytes", "content-type": "application/octet-stream", "cache-control": cc, etag });
+  if (req.headers.get("if-none-match")?.split(",").some((t) => t.trim() === etag)) {
+    return new Response(null, { status: 304, headers: hd });
+  }
+  let start = 0;
+  let end = a.size;
+  let status = 200;
+  const range = req.headers.get("range");
+  const ifRange = req.headers.get("if-range");
+  if (range && (!ifRange || ifRange === etag)) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (m && (m[1] || m[2])) {
+      if (m[1] === "") {
+        start = Math.max(0, a.size - Number(m[2]));
+      } else {
+        start = Number(m[1]);
+        if (m[2] !== "") end = Math.min(a.size, Number(m[2]) + 1);
+      }
+      if (start >= end) {
+        hd.set("content-range", `bytes */${a.size}`);
+        return new Response("range not satisfiable\n", { status: 416, headers: hd });
+      }
+      status = 206;
+      hd.set("content-range", `bytes ${start}-${end - 1}/${a.size}`);
+    }
+  }
+  hd.set("content-length", String(end - start));
+  if (req.method === "HEAD") return new Response(null, { status, headers: hd });
+  // A FixedLengthStream, so that the response has its Content-Length, not chunks.
+  const body = stream(env.STORE, parts, start, end).pipeThrough(new FixedLengthStream(end - start));
+  return new Response(body, { status, headers: hd });
+}
+
 function fileHeaders(o: R2Object, key: string, cc?: string, type?: string): Headers {
   const h = new Headers();
   o.writeHttpMetadata(h);
@@ -153,6 +201,7 @@ function fileHeaders(o: R2Object, key: string, cc?: string, type?: string): Head
 // A file the view names: an object, served under the view's name.
 interface Named {
   hash: string;
+  assembly?: boolean; // hash is an assembly: the file is what it makes (assembly.ts)
   cc: string;
   type: string;
 }
@@ -188,19 +237,21 @@ async function view(env: Env, path: string, url: URL): Promise<Response | Named>
   if (!idxHash) return notFound();
 
   if (rest.length === 0) {
-    return dir ? listing(path, ["index.json", "packages/", "logs/"], cc) : slash(url, cc);
+    return dir ? listing(path, ["index.json", "packages/", "logs/", "sources/"], cc) : slash(url, cc);
   }
   if (rest.length === 1 && rest[0] === "index.json") {
     return { hash: idxHash, cc, type: "application/json" };
   }
-  if (rest[0] !== "packages" && rest[0] !== "logs") return notFound();
+  if (rest[0] !== "packages" && rest[0] !== "logs" && rest[0] !== "sources") return notFound();
   if (rest.length > 2) return notFound();
   const idx = await getJSON<Index>(env, objKey(idxHash));
   if (!idx?.packages) return new Response("index unreadable\n", { status: 502 });
-  const suffix = rest[0] === "packages" ? ".pkg.tar.zst" : ".log";
+  const suffix = ({ packages: ".pkg.tar.zst", logs: ".log", sources: ".src.tar.zst" } as Record<string, string>)[rest[0]];
   const byFile = new Map<string, Entry>();
   for (const [pkg, e] of Object.entries(idx.packages)) {
-    byFile.set(`${pkg}-${e.version}${suffix}`, e);
+    if (rest[0] !== "sources" || (e.source && HASH.test(e.source))) {
+      byFile.set(`${pkg}-${e.version}${suffix}`, e);
+    }
   }
   if (rest.length === 1) {
     return dir ? listing(path, [...byFile.keys()].sort(), cc) : slash(url, cc);
@@ -209,6 +260,9 @@ async function view(env: Env, path: string, url: URL): Promise<Response | Named>
   if (!e) return notFound();
   if (rest[0] === "packages") {
     return HASH.test(e.sha256) ? { hash: e.sha256, cc, type: "application/octet-stream" } : notFound();
+  }
+  if (rest[0] === "sources") {
+    return { hash: e.source!, assembly: true, cc, type: "application/octet-stream" };
   }
   if (!HASH.test(e.key)) return notFound();
   const recHash = await ref(env, `ref/key/${e.key.slice(0, 2)}/${e.key}`);

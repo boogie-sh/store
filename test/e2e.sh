@@ -43,8 +43,27 @@ echo "build log of foo 1.0" > "$work/log1"; log1=$(put "$work/log1")
 key1=$(printf key1 | sha256sum | cut -d' ' -f1) key2=$(printf key2 | sha256sum | cut -d' ' -f1)
 setref "key/${key1:0:2}/$key1" "$(json "{\"outputs\":{\"foo\":\"$pkg1\"},\"log\":\"$log1\"}")"
 setref "key/${key2:0:2}/$key2" "$(json "{\"outputs\":{\"foo\":\"$pkg2\"}}")"
+# A source archive: an assembly of bytes it holds (here a zstd frame, as forge's are) and
+# an object framed as raw blocks (see src/assembly.ts), with what it must make.
+head -c 270000 /dev/urandom > "$work/src1"; src1=$(put "$work/src1")
+printf 'the tar headers and small files\n' > "$work/lit"
+if command -v zstd >/dev/null; then zstd -q -c "$work/lit" > "$work/litz"; else cp "$work/lit" "$work/litz"; fi
+frame() { # frame FILE: FILE as a zstd frame of raw blocks
+    local n off=0 size h; n=$(stat -c %s "$1")
+    printf '\x28\xb5\x2f\xfd\x00\x38'
+    while :; do
+        size=$((n - off > 131072 ? 131072 : n - off))
+        h=$((size << 3 | (off + size == n ? 1 : 0)))
+        printf "\\x$(printf %02x $((h & 255)))\\x$(printf %02x $((h >> 8 & 255)))\\x$(printf %02x $((h >> 16 & 255)))"
+        dd if="$1" iflag=skip_bytes,count_bytes skip="$off" count="$size" bs=64K status=none
+        off=$((off + size))
+        [ "$off" -lt "$n" ] || break
+    done
+}
+{ cat "$work/litz"; frame "$work/src1"; } > "$work/srcarchive"
+asm=$(json "{\"format\":\"assembly v1\",\"size\":$(stat -c %s "$work/srcarchive"),\"sha256\":\"$(sha256sum "$work/srcarchive" | cut -d' ' -f1)\",\"parts\":[{\"data\":\"$(base64 -w0 "$work/litz")\"},{\"object\":\"$src1\",\"size\":270000}]}")
 idx1=$(json "{\"arch\":\"x86_64\",\"packages\":{\"foo\":{\"version\":\"1.0-1\",\"key\":\"$key1\",\"sha256\":\"$pkg1\"}}}")
-idx2=$(json "{\"arch\":\"x86_64\",\"packages\":{\"foo\":{\"version\":\"2.0-1\",\"key\":\"$key2\",\"sha256\":\"$pkg2\"}}}")
+idx2=$(json "{\"arch\":\"x86_64\",\"packages\":{\"foo\":{\"version\":\"2.0-1\",\"key\":\"$key2\",\"sha256\":\"$pkg2\",\"source\":\"$asm\"}}}")
 ts1=$(json "{\"tags\":{\"2026-12-01.1796083200\":\"$idx1\",\"old\":\"$idx1\"}}")
 ts2=$(json "{\"previous\":\"$ts1\",\"tags\":{\"2026-12-02.1796169600\":\"$idx2\",\"old\":\"\"}}")
 setref x86_64/index "$idx2"
@@ -121,6 +140,35 @@ cmp -s "$work/out" "$work/log1" || fail "log content"
 [ "$(code "$base/aarch64/current/index.json")" = 404 ] || fail "no aarch64 index: 404"
 [ "$(code "$base/x86_64/user/current/index.json")" = 404 ] || fail "no user layer index: 404"
 [ "$(code "$base/riscv64/current/index.json")" = 404 ] || fail "unknown arch: 404"
+
+# Source archives: what an entry's assembly makes, served whole or in ranges.
+srcurl=$base/x86_64/current/sources/foo-2.0-1.src.tar.zst
+ssize=$(stat -c %s "$work/srcarchive")
+[ "$(code "$srcurl")" = 200 ] || fail "source archive should be 200: $(cat "$work/out")"
+cmp -s "$work/out" "$work/srcarchive" || fail "source archive content"
+[ "$(hdr content-length)" = "$ssize" ] || fail "source archive content-length: $(hdr content-length)"
+[ "$(hdr etag)" = "\"$(sha256sum "$work/srcarchive" | cut -d' ' -f1)\"" ] || fail "source archive etag: $(hdr etag)"
+[ "$(hdr cache-control)" = "public, max-age=60" ] || fail "source archive cache-control: $(hdr cache-control)"
+if command -v zstd >/dev/null; then
+    zstd -q -dc "$work/out" | cmp -s - <(cat "$work/lit" "$work/src1") || fail "source archive does not decompress to its parts"
+fi
+l=$(stat -c %s "$work/litz")
+for r in 0-3 $((l + 2))-$((l + 9)) $((l + 6 + 131070))-$((l + 6 + 131080)) $((l + 100))-$((l + 6 + 262200)) -500 $((ssize - 10))- 0-; do
+    a=${r%-*} b=${r#*-}
+    if [ -z "$a" ]; then a=$((ssize - b)) b=$((ssize - 1)); fi
+    [ -n "$b" ] || b=$((ssize - 1))
+    want=206
+    [ "$(code -H "range: bytes=$r" "$srcurl")" = $want ] || fail "source range $r: $(cat "$work/out")"
+    cmp -s "$work/out" <(tail -c +$((a + 1)) "$work/srcarchive" | head -c $((b - a + 1))) || fail "source range $r content"
+    [ "$(hdr content-range)" = "bytes $a-$b/$ssize" ] || fail "source range $r content-range: $(hdr content-range)"
+done
+[ "$(code -H "range: bytes=$ssize-" "$srcurl")" = 416 ] || fail "a range past the end should be 416"
+[ "$(code -I "$srcurl")" = 200 ] || fail "HEAD of a source archive should be 200"
+[ "$(hdr content-length)" = "$ssize" ] || fail "HEAD source content-length: $(hdr content-length)"
+[ "$(code -H "if-none-match: \"$(sha256sum "$work/srcarchive" | cut -d' ' -f1)\"" "$srcurl")" = 304 ] || fail "if-none-match should be 304"
+[ "$(code "$base/x86_64/current/sources/")" = 200 ] || fail "source listing should be 200"
+grep -q 'foo-2.0-1.src.tar.zst' "$work/out" || fail "source listing: $(cat "$work/out")"
+[ "$(code "$base/x86_64/2026-12-01.1796083200/sources/foo-1.0-1.src.tar.zst")" = 404 ] || fail "an entry without a source: 404"
 
 # Listings, for people.
 [ "$(code "$base/x86_64/current")" = 301 ] || fail "a directory without / should redirect"
